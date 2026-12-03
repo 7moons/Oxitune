@@ -70,6 +70,21 @@ printf 'installer\n' > app.bin
 expect fail "refresh of unsigned information" sign refresh update.pem unsigned.json . software.rs conf.json
 expect fail "longer than the app accepts" sign release update.pem m.json . 401
 
+# Regression: a native jq.exe (Windows) ends lines with CRLF.
+mkdir crlf
+cat > crlf/jq <<'EOF'
+#!/usr/bin/env bash
+set -o pipefail
+# A literal CR: not every sed knows \r in a replacement.
+"$REAL_JQ" "$@" | sed "s/\$/$(printf '\r')/"
+EOF
+chmod +x crlf/jq
+real_jq=$(command -v jq)
+crlf() { REAL_JQ="$real_jq" PATH="$work/crlf:$PATH" bash "$here/pq-sign.sh" "$@"; }
+cp unsigned.json m.json
+expect ok "signing with a CRLF jq" crlf release update.pem m.json .
+expect ok "verifying with a CRLF jq" crlf verify m.json . software.rs conf.json
+
 # A passphrase-protected key, typed at a terminal.
 phrase='correct horse battery staple'
 cat > typed.exp <<EXP

@@ -22,6 +22,9 @@ set -euo pipefail
 ulimit -c 0 # no core dumps with key material
 
 die() { echo "pq-sign: $*" >&2; exit 1; }
+# A native jq.exe (Windows) ends lines with CRLF, and `read` and $(...) keep
+# the \r: file names then match nothing.
+jq() { command jq "$@" | tr -d '\r'; }
 
 PREFIX='slh-dsa-sha2-256s:'
 UPDATE_CONTEXT=oxitune-update-v1
