@@ -202,15 +202,11 @@ mod tests {
     /// must be async.
     #[test]
     fn test_commands_that_open_windows_are_async() {
-        let source = include_str!("commands.rs").replace("
-", "
-");
+        // Line by line: a Windows checkout may have CRLF.
+        let source: String = include_str!("commands.rs").lines().flat_map(|l| [l, "\n"]).collect();
         let mut checked = 0;
-        for command in source.split("#[tauri::command]
-").skip(1) {
-            let body = command.split("
-}
-").next().unwrap_or_default();
+        for command in source.split("#[tauri::command]\n").skip(1) {
+            let body = command.split("\n}\n").next().unwrap_or_default();
             if body.contains("windows::show") || body.contains("windows::toggle") {
                 checked += 1;
                 assert!(body.starts_with("pub async fn"), "{}", body.lines().next().unwrap_or_default());
