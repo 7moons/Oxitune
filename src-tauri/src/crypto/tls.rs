@@ -25,6 +25,11 @@ pub enum Policy {
 /// (2026-12-03). Re-check with `cargo test -- --ignored live_tls`.
 pub const CLASSICAL_HOSTS: &[&str] = &["github.com", "genius.com", "music.163.com", "apic-desktop.musixmatch.com"];
 
+/// Makes aws-lc-rs the process-wide rustls provider (once).
+pub fn install_default_provider() {
+    let _ = aws_lc_rs::default_provider().install_default();
+}
+
 fn provider(policy: Policy) -> CryptoProvider {
     let mut provider = aws_lc_rs::default_provider();
     provider.kx_groups = match policy {

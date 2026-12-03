@@ -1,37 +1,52 @@
-use crate::crypto::software::{self, PqKey};
-use crate::crypto::tls;
-use base64::{engine::general_purpose::STANDARD, Engine};
+use crate::crypto::release::{check_artifact, is_newer, unix_now, verify_release, Artifact};
+use crate::crypto::{software, tls};
 use serde::Serialize;
-use tauri::AppHandle;
-use tauri_plugin_updater::{Updater, UpdaterExt};
+use tauri::{AppHandle, Manager};
+use tauri_plugin_updater::{Update, Updater, UpdaterExt};
 
 /// The updater with Oxitune's TLS policy: manifest and installers come from
 /// GitHub Pages, which does post-quantum key exchange.
 fn updater(app: &AppHandle) -> Result<Updater, String> {
     app.updater_builder()
         .configure_client(|client| client.use_preconfigured_tls(tls::https_config(tls::Policy::PqRequired)))
+        // Newer or not is decided from the signed version, in `verified_update`.
+        .version_comparator(|_, _| true)
         .build()
         .map_err(|e| e.to_string())
 }
 
-/// The second, post-quantum check of a downloaded installer: the
-/// `slhdsa_signature` of the manifest entry that points at `url`. With no key
-/// configured there is nothing to check (the documented exception in
-/// `crypto/software.rs`); with one, a missing signature is a failure.
-fn check_pq_signature(key: Option<&str>, manifest: &serde_json::Value, url: &str, bytes: &[u8]) -> Result<(), String> {
-    let Some(key) = key else {
-        return Ok(());
+/// Highest release version seen, so a later answer can't offer an older one.
+const FLOOR_FILE: &str = "update_floor";
+
+/// The newest update, verified up to (not including) its bytes.
+async fn verified_update(app: &AppHandle) -> Result<Option<(Update, Artifact)>, String> {
+    if software::UPDATE_PQ_KEYS.is_empty() {
+        return Err("This build has no post-quantum update key; download new versions by hand".into());
+    }
+    // Every answer is looked at, newer or not: an expired or unsigned one
+    // must be an error, not "up to date".
+    let Some(update) = updater(app)?.check().await.map_err(|e| e.to_string())? else {
+        return Ok(None);
     };
-    let refused = || "The update's post-quantum signature is missing or wrong".to_string();
-    let key = PqKey::parse(key).ok_or_else(refused)?;
-    let signature = manifest["platforms"]
-        .as_object()
-        .and_then(|platforms| platforms.values().find(|p| p["url"].as_str() == Some(url)))
-        .or(Some(manifest))
-        .and_then(|entry| entry["slhdsa_signature"].as_str())
-        .and_then(|s| STANDARD.decode(s).ok())
-        .ok_or_else(refused)?;
-    key.verify(bytes, &signature, software::UPDATE_CONTEXT).then_some(()).ok_or_else(refused)
+    let platform = format!("{}-{}", update.target, std::env::consts::ARCH);
+    let release = verify_release(
+        software::UPDATE_PQ_KEYS,
+        &update.raw_json,
+        &update.version,
+        &platform,
+        update.download_url.as_str(),
+        unix_now(),
+    )?;
+    let current = semver::Version::parse(&update.current_version).map_err(|e| e.to_string())?;
+    let floor_path = app.path().app_data_dir().map_err(|e| e.to_string())?.join(FLOOR_FILE);
+    let floor = std::fs::read_to_string(&floor_path).ok().and_then(|s| semver::Version::parse(s.trim()).ok());
+    let newer = is_newer(&release.version, &current, floor.as_ref())?;
+    if floor.is_none_or(|f| release.version > f) {
+        if let Err(e) = crate::secure_fs::write_private(&floor_path, release.version.to_string().as_bytes()) {
+            log::warn!("[Oxitune] couldn't remember the newest release: {e}");
+        }
+    }
+    Ok(newer.then_some((update, release.artifact)))
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -45,9 +60,7 @@ pub struct UpdateInfo {
 /// Checks the configured update endpoint for a newer signed release.
 /// Returns `None` when the running version is already current.
 pub async fn check_for_update(app: &AppHandle) -> Result<Option<UpdateInfo>, String> {
-    let update = updater(app)?.check().await.map_err(|e| e.to_string())?;
-
-    Ok(update.map(|u| UpdateInfo {
+    Ok(verified_update(app).await?.map(|(u, _)| UpdateInfo {
         version: u.version.clone(),
         current_version: u.current_version.clone(),
         body: u.body.clone(),
@@ -58,15 +71,30 @@ pub async fn check_for_update(app: &AppHandle) -> Result<Option<UpdateInfo>, Str
 /// Downloads and installs the latest available update, then restarts the app.
 /// No-ops with an error if no update is currently available.
 pub async fn install_update(app: &AppHandle) -> Result<(), String> {
-    let update = updater(app)?
-        .check()
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "No update is available".to_string())?;
+    let (update, artifact) = verified_update(app).await?.ok_or_else(|| "No update is available".to_string())?;
 
-    // `download` checks the minisign signature.
-    let bytes = update.download(|_chunk_len, _total_len| {}, || {}).await.map_err(|e| e.to_string())?;
-    check_pq_signature(software::UPDATE_PQ_KEY, &update.raw_json, update.download_url.as_str(), &bytes)?;
+    // `download` checks the minisign signature. It has no size limit of its
+    // own, so stop it once it passes the signed size.
+    let (too_big, mut stop) = tokio::sync::oneshot::channel();
+    let (mut too_big, mut received, limit) = (Some(too_big), 0u64, artifact.size);
+    let download = update.download(
+        move |chunk_len, _total_len| {
+            received += chunk_len as u64;
+            if received > limit {
+                if let Some(stop) = too_big.take() {
+                    let _ = stop.send(());
+                }
+            }
+        },
+        || {},
+    );
+    let bytes = tokio::select! {
+        biased;
+        Ok(()) = &mut stop => return Err("Update refused: the download is larger than the signed file".into()),
+        bytes = download => bytes.map_err(|e| e.to_string())?,
+    };
+    // The same buffer is checked and installed.
+    check_artifact(&artifact, &bytes)?;
     update.install(bytes).map_err(|e| e.to_string())?;
 
     app.request_restart();
@@ -77,26 +105,15 @@ pub async fn install_update(app: &AppHandle) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    fn fixture(name: &str) -> Vec<u8> {
-        std::fs::read(format!("{}/tests/fixtures/pqc/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
-    }
-
+    /// The webview must not reach the updater plugin's own commands, which
+    /// skip the checks above.
     #[test]
-    fn test_configured_pq_key_makes_the_signature_mandatory() {
-        let key = String::from_utf8(fixture("slh.pub")).unwrap();
-        let url = "https://example.com/app.AppImage";
-        let bytes = fixture("message.txt");
-        // Signed for the registry, so it must not pass as an update.
-        let wrong_purpose = STANDARD.encode(fixture("message.txt.slhdsa"));
-        let manifest = serde_json::json!({ "platforms": { "linux-x86_64": { "url": url, "slhdsa_signature": wrong_purpose } } });
-        assert!(check_pq_signature(None, &manifest, url, &bytes).is_ok(), "no key: minisign only");
-        assert!(check_pq_signature(Some(&key), &manifest, url, &bytes).is_err());
-        assert!(check_pq_signature(Some(&key), &serde_json::json!({}), url, &bytes).is_err(), "missing");
-        assert!(check_pq_signature(Some("nonsense"), &manifest, url, &bytes).is_err());
-        let signed = serde_json::json!({ "slhdsa_signature": STANDARD.encode(fixture("update.txt.slhdsa")) });
-        let key = String::from_utf8(fixture("update.pub")).unwrap();
-        assert!(check_pq_signature(Some(&key), &signed, url, &bytes).is_ok());
-        assert!(check_pq_signature(Some(&key), &signed, url, b"tampered").is_err());
+    fn test_updater_plugin_is_not_exposed_to_the_webview() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("capabilities");
+        for file in std::fs::read_dir(dir).unwrap() {
+            let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+            assert!(!text.contains("updater:"));
+        }
     }
 
     /// Locks the wire contract with `src/ui/settings.ts`'s `UpdateInfo`

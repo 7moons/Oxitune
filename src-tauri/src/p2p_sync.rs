@@ -23,7 +23,7 @@
 use crate::crypto::tls;
 use crate::sync_crypto::{Opened, RoomCipher};
 use crate::sync_room::{
-    generate_user_id, guest_ended, apply_host_message, host_state_trusted, GuestEnd, JoinDecision, JoinRequest, LeaveReason,
+    generate_user_id, PEER_QUEUE, guest_ended, apply_host_message, host_state_trusted, GuestEnd, JoinDecision, JoinRequest, LeaveReason,
     RejectReason, RoomState, RoomStateWire, SyncEventSink, SyncRoomManager, WireMessage, APPROVAL_TIMEOUT,
     ERR_NOT_FOUND, PROTOCOL_VERSION,
 };
@@ -60,7 +60,7 @@ const BROKER_TIMEOUTS: BrokerTimeouts = BrokerTimeouts {
     connect: Duration::from_secs(6),
     join_window: Duration::from_secs(6),
 };
-const MAX_MQTT_PACKET: usize = 128 * 1024;
+pub(crate) const MAX_MQTT_PACKET: usize = 128 * 1024;
 const JOIN_RETRY_INTERVAL: Duration = Duration::from_millis(1000);
 /// How long a stopping peer keeps driving its MQTT event loop so its last
 /// publishes actually reach the broker before the task exits.
@@ -264,7 +264,7 @@ async fn host_on_broker(
     // Keyed by session and broker, so a loop from an older room can never
     // replace (or remove) a newer room's entry.
     let peer_key = format!("internet:{generation}:{broker}");
-    let (tx, rx) = mpsc::unbounded_channel::<WireMessage>();
+    let (tx, rx) = mpsc::channel::<WireMessage>(PEER_QUEUE);
     manager.register_peer(peer_key.clone(), tx);
     run_host_loop(client, eventloop, &manager, &sink, &cipher, rx, shutdown).await;
     manager.unregister_peer(&peer_key);
@@ -277,7 +277,7 @@ async fn run_host_loop(
     manager: &Arc<SyncRoomManager>,
     sink: &Arc<dyn SyncEventSink>,
     cipher: &RoomCipher,
-    mut outbox_rx: mpsc::UnboundedReceiver<WireMessage>,
+    mut outbox_rx: mpsc::Receiver<WireMessage>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let host_topic = room_topic_host(cipher.topic_id());
@@ -335,7 +335,8 @@ async fn run_host_loop(
                                 }
                             }
                             // Someone else's member id: never theirs to take.
-                            WireMessage::Join { user_id, .. } if manager.has_member(&user_id) => {}
+                            WireMessage::Join { user_id, .. }
+                                if manager.has_member(&user_id) || manager.pending_by_other(&user_id, &sender) => {}
                             WireMessage::Join { user_id, nickname, protocol } => {
                                 let join = JoinRequest { user_id: user_id.clone(), nickname, client_hash: sender, protocol };
                                 match manager.admit_member(join) {
@@ -605,7 +606,7 @@ fn start_guest_session(
     let m = manager.clone();
     let uid = user_id.to_string();
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let (outbox, outbox_rx) = mpsc::unbounded_channel();
+    let (outbox, outbox_rx) = mpsc::channel(PEER_QUEUE);
     let reader_task = tauri::async_runtime::spawn(async move {
         run_guest_loop(client, eventloop, m, sink, uid, cipher, shutdown_rx, outbox_rx, generation).await;
     });
@@ -622,7 +623,7 @@ async fn run_guest_loop(
     my_user_id: String,
     cipher: Arc<RoomCipher>,
     mut shutdown_rx: oneshot::Receiver<()>,
-    mut outbox_rx: mpsc::UnboundedReceiver<WireMessage>,
+    mut outbox_rx: mpsc::Receiver<WireMessage>,
     generation: u64,
 ) {
     let guest_topic = room_topic_guest(cipher.topic_id(), &my_user_id);

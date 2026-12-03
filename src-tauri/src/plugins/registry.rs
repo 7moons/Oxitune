@@ -1,12 +1,14 @@
 //! Plugin registries: an `index.json` signed with minisign (Ed25519) by the
 //! registry's own key, listing each plugin's archive URL and SHA-256. A
 //! registry that also has an SLH-DSA key (`crypto/software.rs`) signs
-//! `index.json.slhdsa` too, and then both signatures are required.
+//! `index.json.slhdsa` too, and then both signatures are required, as are
+//! the index's `sequence` and `expires`.
 //!
 //! Oxitune comes with one registry, the official one (`official()`, its key
 //! built in; the user can hide it), and the user can add others (URL +
-//! public key). Nothing from a registry is used unless the signature checks
-//! out with that key, and no archive is unpacked unless its SHA-256 matches
+//! public key). The official one also needs the SLH-DSA signature to install
+//! anything. Nothing from a registry is used unless the signatures check
+//! out with those keys, and no archive is unpacked unless its SHA-256 matches
 //! the signed index.
 
 use crate::crypto::software;
@@ -24,15 +26,18 @@ pub const OFFICIAL_URL: &str = "https://7moons.github.io/oxitune-plugins/index.j
 /// Only the registry's release workflow holds the secret half.
 pub const OFFICIAL_KEY: &str = "RWQ+DdEUe/BUIiUnj3ovEvBOs/mbG7mVy+1yR0/0VqkAAKX/36+pTw34";
 
-/// The official registry's SLH-DSA key (`slh-dsa-sha2-256s:<base64>`).
-///
-/// **Documented exception while `None`:** the registry publishes only a
-/// minisign signature. Setting it makes `index.json.slhdsa` mandatory.
-pub const OFFICIAL_PQ_KEY: Option<&str> = None;
-
 pub fn official() -> Registry {
-    let public_key = OFFICIAL_PQ_KEY.map_or_else(|| OFFICIAL_KEY.to_string(), |pq| format!("{OFFICIAL_KEY} {pq}"));
+    let public_key = std::iter::once(&OFFICIAL_KEY).chain(software::OFFICIAL_PQ_KEYS).copied().collect::<Vec<_>>().join(" ");
     Registry { url: OFFICIAL_URL.into(), public_key, name: String::new(), official: true }
+}
+
+/// The official registry installs nothing in a build without its SLH-DSA key:
+/// minisign alone is not enough for it.
+pub fn install_allowed(reg: &Registry) -> Result<(), String> {
+    if reg.official && keys(&reg.public_key)?.1.is_empty() {
+        return Err("plugins.error.noProductionKey".into());
+    }
+    Ok(())
 }
 
 /// A registry: the official one or one the user added.
@@ -74,16 +79,23 @@ pub struct RegistryIndex {
     pub format: u32,
     #[serde(default)]
     pub name: String,
+    /// Grows with every published index; an older one is refused (rollback).
+    /// Required when the registry has an SLH-DSA key, as is `expires`.
+    #[serde(default)]
+    pub sequence: Option<u64>,
+    /// Unix seconds after which the index is refused (freeze).
+    #[serde(default)]
+    pub expires: Option<u64>,
     pub plugins: Vec<IndexEntry>,
 }
 
-/// The minisign key and the SLH-DSA key, if the text names one. A malformed
+/// The minisign key and the SLH-DSA keys, if the text names any. A malformed
 /// post-quantum key is an error, never ignored.
-fn keys(text: &str) -> Result<(String, Option<software::PqKey>), String> {
+fn keys(text: &str) -> Result<(String, Vec<software::PqKey>), String> {
     let bad = || "plugins.error.badKey".to_string();
     let (minisign, pq) = software::split_keys(text);
     software::minisign_key(&minisign).ok_or_else(bad)?;
-    let pq = pq.map(|k| software::PqKey::parse(&k).ok_or_else(bad)).transpose()?;
+    let pq = pq.iter().map(|k| software::PqKey::parse(k).ok_or_else(bad)).collect::<Result<_, _>>()?;
     Ok((minisign, pq))
 }
 
@@ -107,15 +119,14 @@ pub fn verify_index(index: &[u8], signature: &str, pq_signature: Option<&[u8]>, 
     if !software::verify_minisign(index, signature, &minisign) {
         return Err(bad());
     }
-    if let Some(pq) = pq {
-        if !pq_signature.is_some_and(|s| pq.verify(index, s, software::REGISTRY_CONTEXT)) {
-            return Err(bad());
-        }
+    if !pq.is_empty() && !pq_signature.is_some_and(|s| pq.iter().any(|k| k.verify(index, s, software::REGISTRY_CONTEXT))) {
+        return Err(bad());
     }
     let parsed: RegistryIndex = serde_json::from_slice(index).map_err(|_| "plugins.error.badIndex".to_string())?;
     if parsed.format != INDEX_FORMAT {
         return Err("plugins.error.badIndex".into());
     }
+    check_freshness(&parsed, !pq.is_empty(), crate::crypto::release::unix_now())?;
     for e in &parsed.plugins {
         let https = url::Url::parse(&e.url).is_ok_and(|u| u.scheme() == "https");
         let hex = e.sha256.len() == 64 && e.sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
@@ -124,6 +135,13 @@ pub fn verify_index(index: &[u8], signature: &str, pq_signature: Option<&[u8]>, 
         }
     }
     Ok(parsed)
+}
+
+fn check_freshness(index: &RegistryIndex, required: bool, now: u64) -> Result<(), String> {
+    if (required && (index.sequence.is_none() || index.expires.is_none())) || index.expires.is_some_and(|e| e <= now) {
+        return Err("plugins.error.staleIndex".into());
+    }
+    Ok(())
 }
 
 fn client(policy: Policy) -> Result<reqwest::Client, String> {
@@ -159,9 +177,9 @@ pub async fn fetch_index(reg: &Registry) -> Result<RegistryIndex, String> {
     let policy = if reg.official { Policy::PqRequired } else { Policy::ClassicalException };
     let index = get_capped(&reg.url, MAX_INDEX_BYTES, policy).await?;
     let sig = get_capped(&format!("{}.minisig", reg.url), 4096, policy).await?;
-    let pq_sig = match keys(&reg.public_key)?.1 {
-        Some(_) => Some(get_capped(&format!("{}.slhdsa", reg.url), 64 * 1024, policy).await?),
-        None => None,
+    let pq_sig = match keys(&reg.public_key)?.1.is_empty() {
+        false => Some(get_capped(&format!("{}.slhdsa", reg.url), 64 * 1024, policy).await?),
+        true => None,
     };
     verify_index(&index, &String::from_utf8_lossy(&sig), pq_sig.as_deref(), &reg.public_key)
 }
@@ -261,5 +279,26 @@ mod tests {
         assert!(validate_registry(&good).is_ok());
         assert!(validate_registry(&Registry { url: "http://example.com/index.json".into(), ..good.clone() }).is_err());
         assert!(validate_registry(&Registry { public_key: "nope".into(), ..good }).is_err());
+    }
+
+    #[test]
+    fn test_a_stale_or_unversioned_index_is_refused() {
+        let index = |sequence, expires| RegistryIndex { format: 1, name: String::new(), sequence, expires, plugins: vec![] };
+        assert!(check_freshness(&index(Some(1), Some(100)), true, 99).is_ok());
+        // Freeze: expired, whether or not the registry has a PQ key.
+        assert!(check_freshness(&index(Some(1), Some(100)), true, 100).is_err());
+        assert!(check_freshness(&index(None, Some(100)), false, 100).is_err());
+        // With a PQ key both fields are required.
+        assert!(check_freshness(&index(None, Some(100)), true, 0).is_err());
+        assert!(check_freshness(&index(Some(1), None), true, 0).is_err());
+        assert!(check_freshness(&index(None, None), false, 0).is_ok());
+    }
+
+    #[test]
+    fn test_the_official_registry_needs_its_pq_key_to_install() {
+        let minisign_only = Registry { public_key: OFFICIAL_KEY.into(), ..official() };
+        assert_eq!(install_allowed(&minisign_only), Err("plugins.error.noProductionKey".into()));
+        // A registry the user added is their own trust decision.
+        assert!(install_allowed(&Registry { official: false, ..minisign_only }).is_ok());
     }
 }

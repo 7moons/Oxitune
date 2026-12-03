@@ -57,17 +57,19 @@ fn expand(prk: &hkdf::Prk, label: &[u8], out: &mut [u8]) {
 pub struct RoomKey(LessSafeKey);
 
 impl RoomKey {
-    /// The key and the public topic id, derived from `secret` under separate
-    /// labels.
-    pub fn derive(salt: &[u8], secret: &[u8]) -> (Self, [u8; 16]) {
+    /// The message key, the LAN beacon key and the public topic id, derived
+    /// from `secret` under separate labels.
+    pub fn derive(salt: &[u8], secret: &[u8]) -> (Self, Self, [u8; 16]) {
         assert!(allow(Algorithm::HkdfSha384), "HKDF-SHA-384 is disabled");
         let prk = hkdf::Salt::new(hkdf::HKDF_SHA384, salt).extract(secret);
-        let mut key = Zeroizing::new([0u8; 32]);
         let mut topic = [0u8; 16];
-        expand(&prk, b"room-key", key.as_mut());
         expand(&prk, b"topic-id", &mut topic);
-        let key = UnboundKey::new(&AES_256_GCM, key.as_ref()).expect("32-byte key");
-        (Self(LessSafeKey::new(key)), topic)
+        let key = |label: &[u8]| {
+            let mut key = Zeroizing::new([0u8; 32]);
+            expand(&prk, label, key.as_mut());
+            Self(LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key.as_ref()).expect("32-byte key")))
+        };
+        (key(b"room-key"), key(b"beacon-key"), topic)
     }
 
     /// `nonce || ciphertext || tag`, with a fresh random 96-bit nonce.
@@ -135,17 +137,18 @@ mod tests {
     /// HKDF-SHA-384 checked against OpenSSL's `kdf HKDF`.
     #[test]
     fn test_hkdf_known_answer() {
-        let (_, topic) = RoomKey::derive(b"salt", b"secret");
+        let (_, _, topic) = RoomKey::derive(b"salt", b"secret");
         assert_eq!(hash::to_hex(&topic), String::from_utf8(fixture("hkdf-topic.hex")).unwrap().trim());
     }
 
     #[test]
     fn test_seal_binds_key_and_aad() {
-        let (key, _) = RoomKey::derive(b"salt", b"secret");
+        let (key, beacon, _) = RoomKey::derive(b"salt", b"secret");
         let sealed = key.seal(b"aad", b"hello".to_vec()).unwrap();
         assert_eq!(key.open(b"aad", &sealed).unwrap(), b"hello");
         assert!(key.open(b"other", &sealed).is_none());
         assert!(RoomKey::derive(b"salt", b"secre7").0.open(b"aad", &sealed).is_none());
+        assert!(beacon.open(b"aad", &sealed).is_none(), "the beacon key is a different key");
         for n in 0..sealed.len() {
             assert!(key.open(b"aad", &sealed[..n]).is_none(), "truncated to {n}");
         }

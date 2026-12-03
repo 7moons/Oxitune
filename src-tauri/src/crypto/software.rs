@@ -6,7 +6,7 @@
 //! hash-based, so it doesn't share a hard problem with the lattice
 //! algorithms used elsewhere). When a publisher has an SLH-DSA key, **both**
 //! must verify: a missing post-quantum signature is a failure, never a reason
-//! to fall back. This is a verification policy over two standard signatures,
+//! to fall back. App updates and the official registry require both. This is a verification policy over two standard signatures,
 //! not a combined signature scheme.
 //!
 //! Signing: `scripts/pq-sign.sh`.
@@ -23,12 +23,18 @@ pub const PQ_KEY_PREFIX: &str = "slh-dsa-sha2-256s:";
 pub const REGISTRY_CONTEXT: &[u8] = b"oxitune-registry-v1";
 pub const UPDATE_CONTEXT: &[u8] = b"oxitune-update-v1";
 
-/// The update key's SLH-DSA half (`slh-dsa-sha2-256s:<base64>`).
+/// The public halves of the production SLH-DSA keys
+/// (`slh-dsa-sha2-256s:<base64>`), for app updates and for the official
+/// plugin registry: two independent key pairs, generated offline
+/// (`docs/updates.md`). A list so a key can be rotated: ship a build that
+/// trusts the old and the new one, switch signing, then ship one without the
+/// old key (that is also how a key is revoked).
 ///
-/// **Documented exception while `None`:** updates are protected by the
-/// updater's minisign signature only. Setting it makes the second signature
-/// mandatory; see `scripts/pq-sign.sh`.
-pub const UPDATE_PQ_KEY: Option<&str> = None;
+/// **An empty list disables the mechanism** (no in-app updates, no installs
+/// from the official registry): there is no fallback to Ed25519 alone, and
+/// the release workflow refuses to build (`scripts/pq-sign.sh gate`).
+pub const UPDATE_PQ_KEYS: &[&str] = &[];
+pub const OFFICIAL_PQ_KEYS: &[&str] = &[];
 
 pub struct PqKey(slh::PublicKey);
 
@@ -46,10 +52,10 @@ impl PqKey {
     }
 }
 
-/// Splits a publisher's key text into the minisign key and the optional
-/// SLH-DSA key written beside it.
-pub fn split_keys(text: &str) -> (String, Option<String>) {
-    let mut pq = None;
+/// Splits a publisher's key text into the minisign key and the SLH-DSA keys
+/// written beside it.
+pub fn split_keys(text: &str) -> (String, Vec<String>) {
+    let mut pq = Vec::new();
     let lines: Vec<String> = text
         .lines()
         .filter_map(|line| {
@@ -58,7 +64,7 @@ pub fn split_keys(text: &str) -> (String, Option<String>) {
                 .filter(|word| {
                     let is_pq = word.starts_with(PQ_KEY_PREFIX);
                     if is_pq {
-                        pq = Some(word.to_string());
+                        pq.push(word.to_string());
                     }
                     !is_pq
                 })
@@ -125,18 +131,39 @@ mod tests {
         println!("SLH-DSA-SHA2-256s verify {:?}, signature {} bytes", start.elapsed() / N, sig.len());
     }
 
+    /// The checks over a whole installer. `OXITUNE_BENCH_DIR` holds
+    /// `big.bin`, `big.bin.minisig` and `minisign.pub` (throwaway key).
+    #[test]
+    #[ignore = "benchmark: needs OXITUNE_BENCH_DIR"]
+    fn bench_artifact_verify() {
+        let dir = std::path::PathBuf::from(std::env::var("OXITUNE_BENCH_DIR").expect("OXITUNE_BENCH_DIR"));
+        let read = |f: &str| std::fs::read(dir.join(f)).unwrap();
+        let data = read("big.bin");
+        let text = |f: &str| String::from_utf8(read(f)).unwrap();
+        let (sig, key) = (text("big.bin.minisig"), text("minisign.pub"));
+        let start = std::time::Instant::now();
+        assert!(verify_minisign(&data, &sig, &key));
+        let minisign = start.elapsed();
+        let start = std::time::Instant::now();
+        std::hint::black_box(crate::crypto::hash::sha384(&[&data]));
+        println!("{} MiB: minisign {minisign:?}, SHA-384 {:?}", data.len() >> 20, start.elapsed());
+    }
+
     #[test]
     fn test_keys_split_and_bad_pq_keys_are_refused() {
         let pq = format!("{PQ_KEY_PREFIX}AAAA");
-        assert_eq!(split_keys(&format!("RWabc {pq}")), ("RWabc".into(), Some(pq.clone())));
-        assert_eq!(split_keys(&format!("untrusted comment: x\nRWabc\n{pq}\n")), ("untrusted comment: x\nRWabc".into(), Some(pq.clone())));
-        assert_eq!(split_keys("RWabc"), ("RWabc".into(), None));
+        assert_eq!(split_keys(&format!("RWabc {pq} {pq}")), ("RWabc".into(), vec![pq.clone(), pq.clone()]));
+        assert_eq!(split_keys(&format!("untrusted comment: x\nRWabc\n{pq}\n")), ("untrusted comment: x\nRWabc".into(), vec![pq.clone()]));
+        assert_eq!(split_keys("RWabc"), ("RWabc".into(), vec![]));
         assert!(PqKey::parse(&pq).is_none());
         assert!(PqKey::parse("RWabc").is_none());
     }
 
+    /// A key that doesn't parse would silently disable the mechanism, and one
+    /// key for both purposes would defeat their separation.
     #[test]
-    fn test_configured_update_key_parses() {
-        assert!(UPDATE_PQ_KEY.is_none_or(|k| PqKey::parse(k).is_some()));
+    fn test_configured_production_keys_parse_and_are_independent() {
+        assert!(UPDATE_PQ_KEYS.iter().chain(OFFICIAL_PQ_KEYS).all(|k| PqKey::parse(k).is_some()));
+        assert!(UPDATE_PQ_KEYS.iter().all(|k| !OFFICIAL_PQ_KEYS.contains(k)));
     }
 }

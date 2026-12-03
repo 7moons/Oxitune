@@ -246,6 +246,16 @@ A registry is a static site with:
   "version", "apiVersion", "description", "author", "permissions", "url",
   "sha256" } ] }`, `url` being the plugin's `.tar.gz` (https).
 - `index.json.minisig`: `minisign -S -m index.json` with the registry key.
+- Post-quantum: `index.json.slhdsa`, made with
+  `scripts/pq-sign.sh registry <key.pem> index.json` (SLH-DSA-SHA2-256s). The
+  index then needs a `sequence` number that grows with every publication and an
+  `expires` time (Unix seconds); an older or expired index is refused.
+  Publish the key on the same line as the minisign key, separated by a space:
+  `RW... slh-dsa-sha2-256s:...`. Users who add the registry with both keys
+  require both signatures. Several `slh-dsa-sha2-256s:` keys may be listed
+  while rotating. Registries without such a key are checked with minisign
+  only. The official registry installs nothing unless both signatures verify.
+- A registry can't replace an installed plugin with a lower version.
 
 [7moons/oxitune-plugins](https://github.com/7moons/oxitune-plugins) is a complete registry
 repository: plugins, the index builder, and a GitHub Actions workflow that

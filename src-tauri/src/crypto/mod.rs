@@ -12,6 +12,7 @@
 //! asks [`allow`] first and fails closed.
 
 pub mod hash;
+pub mod release;
 pub mod room;
 pub mod software;
 pub mod tls;
@@ -100,6 +101,31 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    /// Drops inline `#[cfg(test)] mod name { … }` blocks (closed by a `}` in
+    /// the first column). A `mod name;` declaration cuts nothing.
+    fn without_test_modules(text: &str) -> String {
+        let mut out = String::new();
+        let (mut cfg_test, mut inside) = (false, false);
+        for line in text.lines() {
+            if inside {
+                inside = line != "}";
+                continue;
+            }
+            inside = cfg_test && line.starts_with("mod ") && line.ends_with('{');
+            cfg_test = line == "#[cfg(test)]";
+            out.push_str(line);
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn test_the_guard_reads_code_after_a_test_module() {
+        let text = "#[cfg(test)]\nmod a;\nfn x() {}\n#[cfg(test)]\nmod t {\n    y();\n}\nfn z() {}\n";
+        let code = without_test_modules(text);
+        assert!(code.contains("fn x") && code.contains("fn z") && !code.contains("y();"));
+    }
+
     fn sources(dir: &Path, out: &mut Vec<(String, String)>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
@@ -109,9 +135,7 @@ mod tests {
                 }
             } else if path.extension().is_some_and(|e| e == "rs") {
                 let text = std::fs::read_to_string(&path).unwrap();
-                // Test modules sit at the end of each file.
-                let code = text.split("#[cfg(test)]\nmod ").next().unwrap().to_string();
-                out.push((path.display().to_string(), code));
+                out.push((path.display().to_string(), without_test_modules(&text)));
             }
         }
     }
@@ -128,11 +152,16 @@ mod tests {
             "ring::",
             "fips205::",
             "minisign_verify::",
-            "reqwest::Client::new",
-            "reqwest::Client::builder",
-            "reqwest::ClientBuilder::new",
+            "Client::new(",
+            "Client::builder(",
+            "Client::default(",
+            "ClientBuilder::new(",
             "reqwest::get(",
             "tls_with_default_config",
+            "TlsConfiguration::Native",
+            "TlsConfiguration::Simple",
+            "Transport::tls(",
+            "danger_accept",
         ];
         for (path, code) in files {
             for word in banned {

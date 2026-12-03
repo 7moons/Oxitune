@@ -19,10 +19,13 @@
 //! host (see `sync_room.rs`).
 //!
 //! **Replays.** Each sender keeps a random session id and a counter; a
-//! receiver accepts each (session, counter) once, within a sliding window,
-//! and a new session only with a timestamp within `MAX_CLOCK_SKEW` of its own
-//! clock. So a broker operator (or anyone on the LAN) who records sealed
-//! messages cannot play a `Kicked`, `Leave` or `Control` back later.
+//! receiver accepts each (session, counter) once, within a sliding window. A
+//! new session must be within `MAX_CLOCK_SKEW` of the receiver's clock and
+//! newer than everything accepted from that sender before, so an earlier
+//! session cannot be switched back to. The state lives as long as the process
+//! (`ReplayGuard`, shared by every cipher of a room), across reconnects and
+//! handoffs. Limit: a freshly started app has no memory, and accepts a
+//! recording younger than `MAX_CLOCK_SKEW` once.
 //!
 //! **No downgrade.** Protocol 4 shares no key, topic id or format with
 //! protocol 3 (Ed25519, 130-bit codes), and nothing here reads the old one.
@@ -62,12 +65,20 @@ pub const IDENTITY_FILE: &str = "sync_identity_mldsa87";
 const MAX_CLOCK_SKEW_MS: u64 = 10 * 60 * 1000;
 /// Counters older than `max - REPLAY_WINDOW` are refused outright.
 const REPLAY_WINDOW: u64 = 1024;
-/// Distinct senders tracked per room before the oldest are forgotten.
-const MAX_TRACKED_SENDERS: usize = 256;
+/// Most senders tracked per room. Only ones whose messages are too old to be
+/// replayed are forgotten; past that, new senders are refused.
+const MAX_TRACKED_SENDERS: usize = 4096;
+/// How much older than the first message accepted from a session a later one
+/// of the same session may be (reordering across brokers).
+const REORDER_ALLOWANCE_MS: u64 = 30 * 1000;
+/// Domain of the LAN beacon, which has its own key too.
+const BEACON_AAD_PREFIX: &str = "oxitune-room-v4/beacon:";
 
 pub const CODE_PREFIX: &str = "OXI-";
 pub const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 pub const CODE_LEN: usize = 52;
+/// Code length before protocol 4, only to name that mistake.
+const OLD_CODE_LEN: usize = 26;
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
@@ -90,10 +101,14 @@ pub fn parse_room_code(input: &str) -> Result<String, &'static str> {
     let upper = input.trim().to_ascii_uppercase();
     let rest = upper.strip_prefix(CODE_PREFIX).ok_or("sync.error.badCode")?;
     let body: String = rest.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
-    if body.len() == CODE_LEN && body.bytes().all(|b| CODE_ALPHABET.contains(&b)) {
-        Ok(format!("{CODE_PREFIX}{body}"))
-    } else {
-        Err("sync.error.badCode")
+    if !body.bytes().all(|b| CODE_ALPHABET.contains(&b)) {
+        return Err("sync.error.badCode");
+    }
+    match body.len() {
+        CODE_LEN => Ok(format!("{CODE_PREFIX}{body}")),
+        // Say why, instead of "check the code": it was copied correctly.
+        OLD_CODE_LEN => Err("sync.error.oldCode"),
+        _ => Err("sync.error.badCode"),
     }
 }
 
@@ -128,14 +143,26 @@ impl Identity {
     }
 
     /// The saved identity (`ml-dsa-87:<hex seed>`), or a new one written
-    /// there (owner-only on unix). If it can't be written it lasts until
-    /// restart.
+    /// there (owner-only on unix) when there is none. A file that exists but
+    /// can't be read or parsed is never overwritten: the key in it may be
+    /// recoverable, so this run uses a temporary identity instead.
     pub fn load_or_create(path: &Path) -> Self {
-        if let Ok(saved) = std::fs::read_to_string(path) {
-            let saved = Zeroizing::new(saved);
-            if let Some(seed) = parse_identity(saved.trim()) {
-                return Self::from_seed(&seed);
+        let missing = match std::fs::read_to_string(path) {
+            Ok(saved) => {
+                let saved = Zeroizing::new(saved);
+                if let Some(seed) = parse_identity(saved.trim()) {
+                    return Self::from_seed(&seed);
+                }
+                false
             }
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        };
+        if !missing {
+            log::warn!(
+                "Listen Together: the room identity file is unreadable or damaged; \
+                 leaving it as is and using a temporary identity"
+            );
+            return Self::generate();
         }
         let seed = Zeroizing::new(crypto::random::<{ room::SEED_LEN }>());
         let text = Zeroizing::new(format!(
@@ -215,12 +242,15 @@ pub(crate) struct Opened {
 #[derive(Default)]
 struct SenderWindow {
     sid: u64,
+    /// Oldest sender timestamp accepted in this session.
+    since: u64,
+    /// Newest sender timestamp accepted from this sender in any session.
+    latest: u64,
     max: u64,
     /// Bit i set = counter `max - i` seen.
     seen: u128,
     /// Extra bits for the rest of the window.
     older: std::collections::BTreeSet<u64>,
-    last_used: u64,
 }
 
 impl SenderWindow {
@@ -257,13 +287,53 @@ impl SenderWindow {
     }
 }
 
+/// What has been accepted from each sender in one room.
+#[derive(Default)]
+pub(crate) struct ReplayGuard(Mutex<HashMap<String, SenderWindow>>);
+
+impl ReplayGuard {
+    /// Records the message; false if it is a replay or too old to tell.
+    fn accept(&self, sender: &str, sid: u64, ctr: u64, ts: u64) -> bool {
+        let now = now_ms();
+        let mut senders = self.0.lock();
+        if let Some(window) = senders.get_mut(sender) {
+            if window.sid == sid {
+                let ok = ts >= window.since && window.accept(ctr);
+                if ok {
+                    window.latest = window.latest.max(ts);
+                }
+                return ok;
+            }
+        }
+        // A new session: only if its clock is about right, and newer than
+        // anything this sender sent before.
+        let previous = senders.get(sender).map(|w| w.latest);
+        if now.abs_diff(ts) > MAX_CLOCK_SKEW_MS || previous.is_some_and(|latest| ts <= latest) {
+            return false;
+        }
+        if previous.is_none() && senders.len() >= MAX_TRACKED_SENDERS {
+            senders.retain(|_, w| now.saturating_sub(w.latest) <= MAX_CLOCK_SKEW_MS);
+            if senders.len() >= MAX_TRACKED_SENDERS {
+                return false;
+            }
+        }
+        let since = ts.saturating_sub(REORDER_ALLOWANCE_MS).max(previous.map_or(0, |latest| latest + 1));
+        senders.insert(
+            sender.to_string(),
+            SenderWindow { sid, since, latest: ts, max: ctr, seen: 1, ..SenderWindow::default() },
+        );
+        true
+    }
+}
+
 pub(crate) struct RoomCipher {
     key: room::RoomKey,
+    beacon_key: room::RoomKey,
     topic_id: String,
     identity: Arc<Identity>,
     session: u64,
     counter: AtomicU64,
-    replay: Mutex<HashMap<String, SenderWindow>>,
+    replay: Arc<ReplayGuard>,
 }
 
 impl RoomCipher {
@@ -271,15 +341,38 @@ impl RoomCipher {
     /// by `parse_room_code`), sending as `identity`.
     pub(crate) fn new(room_code: &str, identity: Arc<Identity>) -> Self {
         let code = Zeroizing::new(room_code.trim().to_ascii_uppercase());
-        let (key, topic) = room::RoomKey::derive(HKDF_SALT, code.as_bytes());
+        let (key, beacon_key, topic) = room::RoomKey::derive(HKDF_SALT, code.as_bytes());
         Self {
             key,
+            beacon_key,
             topic_id: crypto::hash::to_hex(&topic),
             identity,
             session: u64::from_le_bytes(crypto::random()),
             counter: AtomicU64::new(1),
-            replay: Mutex::new(HashMap::new()),
+            replay: Arc::default(),
         }
+    }
+
+    /// Checks replays against `guard`, shared with earlier ciphers of the room.
+    pub(crate) fn with_replay_guard(mut self, guard: Arc<ReplayGuard>) -> Self {
+        self.replay = guard;
+        self
+    }
+
+    /// The LAN beacon body: the host's TCP port, sealed under the beacon key.
+    /// Unsigned on purpose, to fit one datagram: it only says where to try.
+    /// The host proves its identity in the TCP handshake.
+    pub(crate) fn seal_beacon(&self, tcp_port: u16) -> Option<Vec<u8>> {
+        self.beacon_key.seal(self.beacon_aad().as_bytes(), tcp_port.to_be_bytes().to_vec())
+    }
+
+    pub(crate) fn open_beacon(&self, data: &[u8]) -> Option<u16> {
+        let plain = self.beacon_key.open(self.beacon_aad().as_bytes(), data)?;
+        Some(u16::from_be_bytes(plain.try_into().ok()?)).filter(|port| *port != 0)
+    }
+
+    fn beacon_aad(&self) -> String {
+        format!("{BEACON_AAD_PREFIX}{}", self.topic_id)
     }
 
     /// Public name of the room on brokers and in LAN beacons.
@@ -327,7 +420,7 @@ impl RoomCipher {
     }
 
     /// The part of `open_msg` behind the AEAD: input from a room member.
-    fn open_signed(&self, plain: &[u8]) -> Option<Opened> {
+    pub(crate) fn open_signed(&self, plain: &[u8]) -> Option<Opened> {
         if plain.len() <= HEADER_LEN || plain[0] != SUITE_ML_DSA_87 {
             return None;
         }
@@ -341,36 +434,11 @@ impl RoomCipher {
             return None;
         }
         let sender = client_hash_of_key(public_key);
-        if !self.fresh(&sender, body.sid, body.ctr, body.ts) {
+        if !self.replay.accept(&sender, body.sid, body.ctr, body.ts) {
             log::debug!("Listen Together: dropped a replayed or stale message");
             return None;
         }
         Some(Opened { msg: body.msg, sender })
-    }
-
-    fn fresh(&self, sender: &str, sid: u64, ctr: u64, ts: u64) -> bool {
-        let now = now_ms();
-        let mut replay = self.replay.lock();
-        if let Some(window) = replay.get_mut(sender) {
-            if window.sid == sid {
-                window.last_used = now;
-                return window.accept(ctr);
-            }
-        }
-        // A sender's new session: only if its clock is about right, so an
-        // old session recorded earlier can't be replayed from scratch.
-        if now.abs_diff(ts) > MAX_CLOCK_SKEW_MS {
-            return false;
-        }
-        if replay.len() >= MAX_TRACKED_SENDERS && !replay.contains_key(sender) {
-            if let Some(oldest) = replay.iter().min_by_key(|(_, w)| w.last_used).map(|(k, _)| k.clone()) {
-                replay.remove(&oldest);
-            }
-        }
-        let mut window = SenderWindow { sid, max: ctr, seen: 1, last_used: now, ..SenderWindow::default() };
-        window.older.clear();
-        replay.insert(sender.to_string(), window);
-        true
     }
 
     /// One LAN protocol line: base64 of the sealed message, plus `\n`.
@@ -400,6 +468,13 @@ mod tests {
     }
 
     #[test]
+    fn test_a_code_from_an_older_version_is_named_as_such() {
+        assert_eq!(parse_room_code(&format!("OXI-{}", "A".repeat(26))), Err("sync.error.oldCode"));
+        assert_eq!(parse_room_code(&format!("OXI-{}", "A".repeat(27))), Err("sync.error.badCode"));
+        assert_eq!(parse_room_code(&format!("OXI-{}", "0".repeat(26))), Err("sync.error.badCode"));
+    }
+
+    #[test]
     fn test_codes_have_260_bits_and_parse_back() {
         let code = generate_room_code();
         assert_eq!(code.len(), CODE_PREFIX.len() + CODE_LEN);
@@ -423,7 +498,7 @@ mod tests {
         assert_eq!(parse_room_code(body), Err("sync.error.badCode"));
         assert_eq!(parse_room_code(&format!("OXI-{}0", &body[1..])), Err("sync.error.badCode"), "0 is not in the alphabet");
         // A 130-bit protocol-3 code is no longer a room code.
-        assert_eq!(parse_room_code("OXI-ABCDEFGHJKLMNPQRSTUVWXYZ23"), Err("sync.error.badCode"));
+        assert_eq!(parse_room_code("OXI-ABCDEFGHJKLMNPQRSTUVWXYZ23"), Err("sync.error.oldCode"));
     }
 
     #[test]
@@ -549,23 +624,108 @@ mod tests {
     #[test]
     #[ignore = "benchmark: cargo test --release -- --ignored --nocapture bench_"]
     fn bench_seal_and_open() {
+        use crate::sync_room::SyncPlaybackState;
         let tx = cipher(CODE, "tx");
-        let rx = cipher(CODE, "rx");
-        const N: u32 = 500;
-        let start = std::time::Instant::now();
-        let sealed: Vec<_> = (0..N).map(|_| tx.seal_msg(&hb("user-0123456789")).unwrap()).collect();
-        let seal = start.elapsed() / N;
-        let start = std::time::Instant::now();
-        sealed.iter().for_each(|m| assert!(rx.open_msg(m).is_some()));
-        println!("seal {seal:?}, open {:?}, message {} bytes, LAN line {} bytes", start.elapsed() / N, sealed[0].len(), tx.seal_line(&hb("user-0123456789")).unwrap().len());
+        let playback = WireMessage::Playback {
+            state: SyncPlaybackState {
+                video_id: "dQw4w9WgXcQ".into(),
+                title: "A song title of ordinary length (Remastered)".into(),
+                artist: "An artist of ordinary name".into(),
+                current_time_secs: 123.456,
+                is_playing: true,
+                timestamp_ms: now_ms(),
+            },
+        };
+        const N: u32 = 2000;
+        for (name, msg) in [("heartbeat", hb("user-0123456789")), ("playback", playback)] {
+            let rx = cipher(CODE, "rx");
+            let start = std::time::Instant::now();
+            let sealed: Vec<_> = (0..N).map(|_| tx.seal_msg(&msg).unwrap()).collect();
+            let seal = start.elapsed() / N;
+            let start = std::time::Instant::now();
+            sealed.iter().for_each(|m| assert!(rx.open_msg(m).is_some()));
+            let open = start.elapsed() / N;
+            println!("{name}: seal {seal:?}, open {open:?}, message {} bytes, LAN line {} bytes", sealed[0].len(), tx.seal_line(&msg).unwrap().len());
+        }
+        println!("beacon {} bytes", tx.seal_beacon(50000).unwrap().len());
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        println!("{}", status.lines().filter(|l| l.starts_with("VmRSS") || l.starts_with("VmHWM")).collect::<Vec<_>>().join(", "));
     }
 
     #[test]
     fn test_stale_session_is_refused() {
-        let rx = cipher(CODE, "rx");
-        assert!(!rx.fresh("someone", 7, 1, now_ms() - 2 * MAX_CLOCK_SKEW_MS));
-        assert!(rx.fresh("someone", 7, 1, now_ms()));
-        assert!(rx.fresh("someone", 7, 2, 0), "same session: the counter decides");
+        let rx = ReplayGuard::default();
+        let now = now_ms();
+        assert!(!rx.accept("someone", 7, 1, now - 2 * MAX_CLOCK_SKEW_MS));
+        assert!(rx.accept("someone", 7, 1, now));
+        assert!(rx.accept("someone", 7, 2, now), "same session: the counter decides");
+        assert!(!rx.accept("someone", 7, 3, now - 2 * REORDER_ALLOWANCE_MS), "older than the session's start");
+    }
+
+    /// Regression: only one window per sender was kept, so recorded messages
+    /// of an earlier session were accepted again after a newer one.
+    #[test]
+    fn test_earlier_session_cannot_be_replayed_after_a_newer_one() {
+        let rx = ReplayGuard::default();
+        let t = now_ms();
+        assert!(rx.accept("host", 1, 10, t - 3000));
+        assert!(rx.accept("host", 2, 1, t - 2000), "reconnected");
+        assert!(!rx.accept("host", 1, 10, t - 3000), "recorded from session 1");
+        assert!(!rx.accept("host", 1, 9, t - 3500), "never delivered, but older");
+        assert!(!rx.accept("host", 2, 1, t - 2000));
+        assert!(rx.accept("host", 1, 11, t), "two live installs sharing a key still get through");
+        assert!(!rx.accept("host", 1, 10, t - 3000));
+        assert!(!rx.accept("host", 2, 1, t - 2000));
+    }
+
+    /// A reconnect or handoff builds a new cipher; what was seen stays seen.
+    #[test]
+    fn test_replay_state_survives_a_new_cipher() {
+        let tx = cipher(CODE, "tx");
+        let guard = Arc::new(ReplayGuard::default());
+        let sealed = tx.seal_msg(&hb("x")).unwrap();
+        assert!(cipher(CODE, "rx").with_replay_guard(guard.clone()).open_msg(&sealed).is_some());
+        assert!(cipher(CODE, "rx").with_replay_guard(guard).open_msg(&sealed).is_none());
+    }
+
+    #[test]
+    fn test_full_sender_table_forgets_only_unreplayable_senders() {
+        let rx = ReplayGuard::default();
+        let now = now_ms();
+        for i in 0..MAX_TRACKED_SENDERS {
+            assert!(rx.accept(&format!("s{i}"), 1, 1, now));
+        }
+        assert!(!rx.accept("one-more", 1, 1, now), "refused rather than forgetting a replayable one");
+        assert!(!rx.accept("s0", 1, 1, now));
+        rx.0.lock().get_mut("s0").unwrap().latest = now - 2 * MAX_CLOCK_SKEW_MS;
+        assert!(rx.accept("one-more", 1, 1, now));
+    }
+
+    #[test]
+    fn test_beacon_is_small_sealed_and_not_a_message() {
+        let host = cipher(CODE, "host");
+        let beacon = host.seal_beacon(5555).unwrap();
+        assert_eq!(beacon.len(), 12 + 2 + 16);
+        assert_eq!(cipher(CODE, "guest").open_beacon(&beacon), Some(5555));
+        assert!(cipher(CODE, "guest").open_msg(&beacon).is_none());
+        assert!(cipher(CODE, "guest").open_beacon(&host.seal_msg(&hb("x")).unwrap()).is_none());
+        let mut bad = beacon.clone();
+        bad[13] ^= 1;
+        assert!(host.open_beacon(&bad).is_none());
+        assert!(host.open_beacon(&host.seal_beacon(0).unwrap()).is_none(), "port 0");
+        let other = cipher("OXI-ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ", "x");
+        assert!(other.open_beacon(&beacon).is_none());
+    }
+
+    #[test]
+    fn test_nonces_never_repeat_across_ciphers_of_a_room() {
+        let (a, b) = (cipher(CODE, "a"), cipher(CODE, "b"));
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..5000 {
+            for c in [&a, &b] {
+                assert!(seen.insert(c.seal_beacon(1).unwrap()[..12].to_vec()));
+            }
+        }
     }
 
     #[test]
@@ -588,10 +748,12 @@ mod tests {
             assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         }
         assert!(std::fs::read_to_string(&path).unwrap().starts_with("ml-dsa-87:"));
-        // A bare seed (protocol 3's format) or junk is not this identity.
+        // A bare seed (protocol 3's format) or junk is not this identity, and
+        // is left on disk for recovery.
         for junk in ["garbage", &"ab".repeat(32), "ml-dsa-87:zz"] {
             std::fs::write(&path, junk).unwrap();
             assert_ne!(Identity::load_or_create(&path).client_hash(), first.client_hash());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), junk, "must not be overwritten");
         }
     }
 }

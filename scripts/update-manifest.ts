@@ -2,9 +2,10 @@
  * Builds the update manifest GitHub Pages serves (`updates/latest.json`)
  * from a release's `latest.json`, and says which release files to copy next
  * to it. Pages mirrors the newest published release
- * (.github/workflows/pages.yml). Every file is still checked by the app
- * against the minisign signature in the manifest, made with the key built
- * into the app, so the host can't swap anything.
+ * (.github/workflows/pages.yml). The signed `release` and its signature are
+ * copied unchanged (they name files and hashes, not URLs), and the app checks
+ * every download against them and the minisign signature with keys built into
+ * it, so the host can't swap anything.
  *
  *   bun scripts/update-manifest.ts <release latest.json> <base URL> <tag> <out dir>
  *   -> writes <out dir>/latest.json, prints one asset name per line

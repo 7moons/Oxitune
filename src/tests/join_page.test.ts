@@ -24,4 +24,11 @@ describe('Discord "Listen along" landing page', () => {
   test('is the page the app links to', () => {
     expect(joinLink).toContain('pub const INVITE_PAGE: &str = "https://7moons.github.io/Oxitune/join/";');
   });
+
+  test('the bad-code message states the current code length', () => {
+    const i18n = readFileSync('src/ui/i18n.ts', 'utf8');
+    const messages = [...i18n.matchAll(/'sync\.error\.badCode': '(.*)',/g)].map((m) => m[1]);
+    expect(messages.length).toBe(2);
+    for (const message of messages) expect(message).toContain(` ${length} `);
+  });
 });

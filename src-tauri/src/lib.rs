@@ -70,10 +70,7 @@ pub struct AppState {
 /// process, and without it rustls panics when more than one provider is
 /// compiled in.
 pub fn ensure_crypto_provider() {
-    static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    });
+    crypto::tls::install_default_provider();
 }
 
 #[cfg(test)]

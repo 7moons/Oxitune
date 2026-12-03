@@ -78,6 +78,9 @@ pub struct PluginState {
     /// The user removed the official registry.
     #[serde(default)]
     pub official_hidden: bool,
+    /// Highest index `sequence` seen per registry URL.
+    #[serde(default)]
+    pub registry_sequences: std::collections::BTreeMap<String, u64>,
     /// Where `media:save` puts songs (the user's choice; `None` = the
     /// default, `media_dir()`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -96,6 +99,7 @@ impl Default for PluginState {
             registries: Vec::new(),
             update_interval_hours: DEFAULT_UPDATE_HOURS,
             official_hidden: false,
+            registry_sequences: Default::default(),
             media_dir: None,
         }
     }
@@ -453,11 +457,11 @@ impl PluginManager {
         if reg.url == registry::OFFICIAL_URL {
             // Adding the official address brings the built-in one back,
             // with its built-in key, whatever key was typed.
-            let index = registry::fetch_index(&registry::official()).await?;
+            let index = self.fetch_index(&registry::official()).await?;
             self.update_state(|s| s.official_hidden = false);
             return Ok(index);
         }
-        let index = registry::fetch_index(&reg).await?;
+        let index = self.fetch_index(&reg).await?;
         let reg = Registry {
             name: if reg.name.trim().is_empty() { index.name.clone() } else { reg.name },
             official: false,
@@ -468,6 +472,24 @@ impl PluginManager {
             s.registries.push(reg);
         });
         Ok(index)
+    }
+
+    /// A verified index that is not older than one already seen.
+    pub async fn fetch_index(&self, reg: &Registry) -> Result<registry::RegistryIndex, String> {
+        let index = registry::fetch_index(reg).await?;
+        self.note_sequence(&reg.url, index.sequence)?;
+        Ok(index)
+    }
+
+    fn note_sequence(&self, url: &str, sequence: Option<u64>) -> Result<(), String> {
+        let seen = self.state.lock().registry_sequences.get(url).copied();
+        if sequence < seen {
+            return Err("plugins.error.staleIndex".into());
+        }
+        if let Some(sequence) = sequence.filter(|s| Some(*s) != seen) {
+            self.update_state(|s| s.registry_sequences.insert(url.to_string(), sequence));
+        }
+        Ok(())
     }
 
     pub fn remove_registry(&self, url: &str) {
@@ -526,7 +548,7 @@ impl PluginManager {
             .into_iter()
             .find(|r| r.url == registry_url)
             .ok_or("plugins.error.noSuchRegistry")?;
-        let index = registry::fetch_index(&reg).await?;
+        let index = self.fetch_index(&reg).await?;
         index.plugins.into_iter().find(|p| p.id == id).ok_or_else(|| "plugins.error.notInRegistry".to_string())
     }
 
@@ -534,10 +556,17 @@ impl PluginManager {
     /// exactly what the user was shown: the version's permissions.
     pub async fn install(&self, registry_url: &str, id: &str, accepted: Vec<String>) -> Result<Manifest, String> {
         let entry = self.find_entry(registry_url, id).await?;
+        refuse_downgrade(self.state.lock().installed.get(id), registry_url, &entry.version)?;
         self.install_entry(registry_url, &entry, accepted).await
     }
 
     async fn install_entry(&self, registry_url: &str, entry: &IndexEntry, accepted: Vec<String>) -> Result<Manifest, String> {
+        let reg = self
+            .registries()
+            .into_iter()
+            .find(|r| r.url == registry_url)
+            .ok_or("plugins.error.noSuchRegistry")?;
+        registry::install_allowed(&reg)?;
         if entry.api_version != manifest::API_VERSION {
             return Err("plugins.error.apiVersion".into());
         }
@@ -603,7 +632,7 @@ impl PluginManager {
         let state = self.state();
         let mut installed = 0;
         for reg in &self.registries() {
-            let index = match registry::fetch_index(reg).await {
+            let index = match self.fetch_index(reg).await {
                 Ok(i) => i,
                 Err(e) => {
                     log::info!("[Oxitune Plugins] registry {} unavailable: {e}", reg.url);
@@ -643,6 +672,18 @@ impl PluginManager {
 
     pub fn set_update_interval(&self, hours: u32) {
         self.update_state(|s| s.update_interval_hours = hours.min(24 * 7));
+    }
+}
+
+/// An install from the same registry never replaces a newer version with an
+/// older one (uninstalling first is the user's way back).
+fn refuse_downgrade(installed: Option<&Installed>, registry_url: &str, version: &str) -> Result<(), String> {
+    let Some(inst) = installed.filter(|i| i.registry.as_deref() == Some(registry_url)) else {
+        return Ok(());
+    };
+    match (semver::Version::parse(version), semver::Version::parse(&inst.version)) {
+        (Ok(new), Ok(cur)) if new >= cur => Ok(()),
+        _ => Err("plugins.error.downgrade".into()),
     }
 }
 
@@ -937,5 +978,35 @@ mod tests {
         let again = PluginManager::new(m.root.clone());
         assert!(again.state().installed.contains_key("com.example.theme"));
         assert_eq!(again.state().update_interval_hours, 6);
+    }
+
+    #[test]
+    fn test_an_older_registry_index_is_refused_after_a_newer_one_across_restarts() {
+        let (_d, m) = manager();
+        let url = "https://example.com/index.json";
+        assert!(m.note_sequence(url, None).is_ok(), "a registry that never had one");
+        assert!(m.note_sequence(url, Some(5)).is_ok());
+        let m = PluginManager::new(m.root.clone());
+        assert!(m.note_sequence(url, Some(4)).is_err());
+        assert!(m.note_sequence(url, None).is_err(), "the number can't be dropped");
+        assert!(m.note_sequence(url, Some(5)).is_ok());
+        assert!(m.note_sequence(url, Some(6)).is_ok());
+        assert!(m.note_sequence(url, Some(5)).is_err());
+    }
+
+    #[test]
+    fn test_a_registry_cannot_downgrade_an_installed_plugin() {
+        let url = "https://example.com/index.json";
+        let installed: Installed = serde_json::from_value(serde_json::json!({
+            "version": "1.2.0", "source": serde_json::to_value(Source::Registry).unwrap(),
+            "registry": url, "enabled": true
+        }))
+        .unwrap();
+        let check = |version| refuse_downgrade(Some(&installed), url, version);
+        assert!(check("1.2.0").is_ok());
+        assert!(check("1.3.0").is_ok());
+        assert_eq!(check("1.1.9"), Err("plugins.error.downgrade".into()));
+        assert!(check("not-a-version").is_err());
+        assert!(refuse_downgrade(None, url, "0.0.1").is_ok());
     }
 }
