@@ -19,6 +19,10 @@ describe("What's new", () => {
     ]);
   });
 
+  test('code spans lose their backticks', () => {
+    expect(parseNotes('- codes are `OXI-` plus 52')).toEqual([{ kind: 'list', items: ['codes are OXI- plus 52'] }]);
+  });
+
   test('bold parts sit at odd positions, markup stays text', () => {
     expect(boldParts('**Listen:** <b>x</b>')).toEqual(['', 'Listen:', ' <b>x</b>']);
   });

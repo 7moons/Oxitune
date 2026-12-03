@@ -1,7 +1,7 @@
 /**
  * The small part of Markdown the release notes use
  * (.github/release-notes/*.md): headings written as a whole bold line,
- * paragraphs, "- " lists and **bold**. Rendered with text nodes only.
+ * paragraphs, "- " lists, **bold** and `code` (shown as plain text). Rendered with text nodes only.
  */
 
 export type Block = { kind: 'heading' | 'paragraph'; text: string } | { kind: 'list'; items: string[] };
@@ -9,7 +9,7 @@ export type Block = { kind: 'heading' | 'paragraph'; text: string } | { kind: 'l
 export function parseNotes(markdown: string): Block[] {
   const blocks: Block[] = [];
   for (const raw of markdown.replace(/\r\n/g, '\n').split('\n')) {
-    const line = raw.trim();
+    const line = raw.trim().replace(/`([^`]*)`/g, '$1');
     if (!line) continue;
     // The download hint is for the GitHub release page.
     if (line.startsWith('Download the installer')) continue;
