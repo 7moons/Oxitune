@@ -194,11 +194,12 @@ mod tests {
         assert!(from_item(&item).is_none());
     }
 
+    /// A real, long-listed song: the fixtures' invented names find nothing.
     #[tokio::test]
     #[ignore = "network"]
     async fn test_live_lrclib() {
         let found = Lrclib::new(crate::crypto::tls::http(crate::crypto::tls::Policy::PqRequired).build().unwrap())
-            .search(&Query { title: "Take A Turn".into(), artist: "Paper Moths".into(), ..Default::default() })
+            .search(&Query { title: "Never Gonna Give You Up".into(), artist: "Rick Astley".into(), ..Default::default() })
             .await
             .unwrap();
         assert!(!found.is_empty());
