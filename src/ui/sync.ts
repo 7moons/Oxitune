@@ -3,7 +3,7 @@ import { t } from '../preload/ui/i18n';
 import { canControl, canKick, MemberRole, roleOf, SYNC_REACTIONS, votesNeeded } from '../preload/syncRoles';
 import { DRAG_ICON, enableReorder, restoreReorderFocus } from '../preload/ui/reorder';
 import { initAmbientBackdrop } from './ambient';
-import { getInitials } from './format';
+import { getInitials, isOldRoomCode } from './format';
 import { COMPANION_LOCALES, I18nKey, tr } from './i18n';
 import { BrokerProbe, describeProbes } from './syncProbe';
 import { initWindowChrome } from './window';
@@ -638,7 +638,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!code || activeRoom || !joinCode) return;
     selectTab(false);
     joinCode.value = code;
-    setStatusHint('guest-status-hint', tr('sync.joinLink'));
+    setStatusHint('guest-status-hint', tr(isOldRoomCode(code) ? 'sync.error.oldCode' : 'sync.joinLink'));
     guestNick?.focus();
   };
   window.__TAURI__?.event.listen<string>('sync-join-link', (e) => useJoinLink(e.payload));

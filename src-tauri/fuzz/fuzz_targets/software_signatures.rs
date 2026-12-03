@@ -17,6 +17,9 @@ fuzz_target!(|data: &[u8]| {
         assert!(!key.verify(b"fuzz", data, software::UPDATE_CONTEXT));
     }
     let Ok(text) = std::str::from_utf8(data) else { return };
+    if let Some(floor) = release::Floor::parse(text) {
+        assert_eq!(release::Floor::parse(&floor.to_text()), Some(floor));
+    }
     let (minisign, pq) = software::split_keys(text);
     let _ = software::minisign_key(&minisign);
     for key in &pq {

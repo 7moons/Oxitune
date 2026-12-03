@@ -155,6 +155,8 @@ pub fn run() {
             .unwrap_or_else(sync_crypto::Identity::generate),
     );
 
+    let sync_replay_file = config_manager.config_path().parent().map(|dir| dir.join("sync_replay.json"));
+
     crash::install_panic_hook(logs_dir.clone(), env!("CARGO_PKG_VERSION").to_string());
 
     let plugin_manager = Arc::new(plugins::PluginManager::new(
@@ -168,7 +170,11 @@ pub fn run() {
         mpris: Mutex::new(None),
         current_track: Mutex::new(None),
         invites: join_link::InviteState::default(),
-        sync_room: Arc::new(SyncRoomManager::new().with_identity(sync_identity)),
+        sync_room: Arc::new(match sync_replay_file {
+            Some(path) => SyncRoomManager::new().with_replay_file(path),
+            None => SyncRoomManager::new(),
+        }
+        .with_identity(sync_identity)),
         power_manager: PowerManager::new(),
         remote_status: Arc::new(remote_server::RemoteServerStatus::new(
             initial_config.remote_enabled,

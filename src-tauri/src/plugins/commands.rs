@@ -97,12 +97,14 @@ pub async fn plugins_add_registry(
     url: String,
     public_key: String,
     name: Option<String>,
+    allow_classical: Option<bool>,
 ) -> Result<(), String> {
     plugins
         .add_registry(Registry {
             url: url.trim().to_string(),
             public_key: public_key.trim().to_string(),
             name: name.unwrap_or_default(),
+            allow_classical: allow_classical.unwrap_or(false),
             official: false,
         })
         .await

@@ -1,0 +1,33 @@
+name: fuzz
+
+# Coverage-guided fuzzing of the parsers that read untrusted bytes
+# (src-tauri/fuzz). Weekly, or by hand from the Actions tab. A crash prints the
+# input; reproduce with `cargo +nightly fuzz run <target> <file>`.
+on:
+  schedule:
+    - cron: '41 3 * * 2'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [room_message, software_signatures]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable branch
+        with:
+          toolchain: nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri/fuzz
+      - run: cargo +nightly install cargo-fuzz --version 0.13.2 --locked
+      - name: fuzz ${{ matrix.target }}
+        working-directory: src-tauri
+        run: cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=900 -rss_limit_mb=2048

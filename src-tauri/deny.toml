@@ -12,13 +12,16 @@ unmaintained = "workspace"
 ignore = [
     # rustls-webpki 0.102.8 comes only from rumqttc 0.25.1, which uses it for
     # nothing but the `webpki::Error` type in its own error enum. Certificate
-    # verification runs through rustls 0.23.45 -> rustls-webpki 0.103.15,
-    # which has all four fixes. Drop these once rumqttc bumps the crate.
-    { id = "RUSTSEC-2026-0049", reason = "rumqttc links webpki 0.102 only for its error type; verification uses 0.103.15" },
+    # verification runs through rustls 0.23.46 -> rustls-webpki 0.103.16,
+    # which has every fix below. rumqttc 0.25.1 is the newest release and each
+    # of its rustls features pulls 0.102 (checked 2026-12-03). We hand it a
+    # ready rustls config (guarded by a test in src/crypto/mod.rs). Drop these
+    # once rumqttc bumps the crate.
+    { id = "RUSTSEC-2026-0049", reason = "rumqttc links webpki 0.102 only for its error type; verification uses 0.103.16" },
     { id = "RUSTSEC-2026-0098", reason = "same" },
     { id = "RUSTSEC-2026-0099", reason = "same" },
     { id = "RUSTSEC-2026-0104", reason = "same" },
-    { id = "RUSTSEC-2026-0382", reason = "Temporary exception for rustls-webpki 0.102.8 via rumqttc 0.25.1" },
+    { id = "RUSTSEC-2026-0382", reason = "same" },
 ]
 
 [licenses]

@@ -25,7 +25,7 @@ pub(crate) use features::votes_needed;
 pub use features::{parse_video_id, REACTIONS};
 pub(crate) use features::pick_successor;
 
-use crate::sync_crypto::{Identity, Opened, ReplayGuard, RoomCipher};
+use crate::sync_crypto::{Identity, Opened, ReplayGuard, ReplayStore, RoomCipher};
 pub use crate::sync_crypto::{generate_room_code, parse_room_code};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -700,6 +700,7 @@ pub struct SyncRoomManager {
     host_book: Mutex<HostBook>,
     /// Replay state by room topic, outliving reconnects and handoffs.
     replay: Mutex<HashMap<String, Arc<ReplayGuard>>>,
+    replay_store: Option<Arc<ReplayStore>>,
 }
 
 impl Default for SyncRoomManager {
@@ -748,6 +749,7 @@ impl SyncRoomManager {
             identity: Arc::new(Identity::generate()),
             host_book: Mutex::new(HostBook::default()),
             replay: Mutex::new(HashMap::new()),
+            replay_store: None,
         }
     }
 
@@ -756,6 +758,12 @@ impl SyncRoomManager {
     /// restart.
     pub fn with_identity(mut self, identity: Arc<Identity>) -> Self {
         self.identity = identity;
+        self
+    }
+
+    /// Where replay protection survives a restart.
+    pub fn with_replay_file(mut self, path: std::path::PathBuf) -> Self {
+        self.replay_store = Some(Arc::new(ReplayStore::load(path)));
         self
     }
 
@@ -772,7 +780,16 @@ impl SyncRoomManager {
     pub(crate) fn cipher(&self, code: &str) -> RoomCipher {
         let cipher = RoomCipher::new(code, self.identity.clone());
         // One entry per room joined in this run.
-        let guard = self.replay.lock().entry(cipher.topic_id().to_string()).or_default().clone();
+        let topic = cipher.topic_id().to_string();
+        let guard = self
+            .replay
+            .lock()
+            .entry(topic.clone())
+            .or_insert_with(|| match &self.replay_store {
+                Some(store) => Arc::new(ReplayGuard::stored(store.clone(), &topic)),
+                None => Arc::default(),
+            })
+            .clone();
         cipher.with_replay_guard(guard)
     }
 
@@ -2377,6 +2394,80 @@ mod tests {
         connect_to_host(guest, sink, addr, nickname.to_string(), Arc::new(guest.cipher(&code)), &[]).await
     }
 
+    /// A full room over the real LAN path (UDP discovery, then TCP) with the
+    /// app's own timings. Needs a network where broadcasts arrive and nobody
+    /// else listens on 47863:
+    /// `unshare -rn sh -c 'ip link set lo up; ip link add d0 type dummy;
+    /// ip addr add 10.9.0.1/24 broadcast 10.9.0.255 dev d0; ip link set d0 up;
+    /// ip route add default dev d0; <test binary> --ignored --nocapture load_'`
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "load test: needs LAN broadcast"]
+    async fn load_full_room_over_lan() {
+        /// Bytes sent so far on every interface of this network namespace.
+        fn sent_bytes() -> u64 {
+            let table = std::fs::read_to_string("/proc/net/dev").unwrap();
+            table.lines().skip(2).filter_map(|l| l.split(':').nth(1)?.split_whitespace().nth(8)?.parse::<u64>().ok()).sum()
+        }
+        fn cpu_ticks() -> u64 {
+            let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+            let fields: Vec<&str> = stat.rsplit(')').next().unwrap().split_whitespace().collect();
+            fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
+        }
+        fn rss_kib() -> u64 {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            status.lines().find_map(|l| l.strip_prefix("VmRSS:")?.split_whitespace().next()?.parse().ok()).unwrap()
+        }
+        const SECONDS: u32 = 60;
+
+        let rss_before = rss_kib();
+        let host = local_install("host");
+        let host_sink: Arc<dyn SyncEventSink> = Arc::new(RecordingSink::default());
+        let code = create_room(&host, host_sink.clone(), "Host".into()).await.unwrap().room_code;
+
+        let mut guests = Vec::new();
+        let started = Instant::now();
+        for i in 1..MAX_MEMBERS {
+            let guest = local_install(&format!("guest-{i}"));
+            let sink = Arc::new(RecordingSink::default());
+            join_room(&guest, sink.clone(), code.clone(), format!("Guest {i}")).await.unwrap_or_else(|e| panic!("guest {i}: {e}"));
+            guests.push((guest, sink));
+        }
+        println!("{} guests joined in {:?}", guests.len(), started.elapsed());
+        let extra = local_install("one-too-many");
+        let refused = join_room(&extra, Arc::new(RecordingSink::default()), code.clone(), "Extra".into()).await;
+        assert_eq!(refused.unwrap_err(), RejectReason::Full.message_key());
+
+        let (bytes, cpu) = (sent_bytes(), cpu_ticks());
+        let (mut worst, mut total) = (Duration::ZERO, Duration::ZERO);
+        for i in 0..SECONDS {
+            let state = SyncPlaybackState { current_time_secs: f64::from(i), ..playing("AAAAAAAAAA1") };
+            let sent = Instant::now();
+            broadcast_playback(&host, &host_sink, state);
+            let arrived = wait_until(
+                || guests.iter().all(|(g, _)| g.get_room_state().and_then(|r| r.playback_state).is_some_and(|p| p.current_time_secs == f64::from(i))),
+                Duration::from_secs(1),
+            )
+            .await;
+            assert!(arrived, "update {i} did not reach everyone within 1 s");
+            worst = worst.max(sent.elapsed());
+            total += sent.elapsed();
+            tokio::time::sleep(Duration::from_secs(1).saturating_sub(sent.elapsed())).await;
+        }
+        // Linux reports ticks of 1/100 s.
+        let cpu_percent = (cpu_ticks() - cpu) as f64 / f64::from(SECONDS);
+        println!(
+            "fan-out to all: mean {:?}, worst {worst:?} (polled every 10 ms); {:.1} kB/s on the wire for the whole room; {cpu_percent:.1}% of one core for all {MAX_MEMBERS} endpoints; RSS +{} MiB",
+            total / SECONDS,
+            (sent_bytes() - bytes) as f64 / f64::from(SECONDS) / 1000.0,
+            (rss_kib() - rss_before) / 1024,
+        );
+
+        assert_eq!(host.get_room_state().unwrap().members.len(), MAX_MEMBERS, "nobody dropped");
+        assert!(guests.iter().all(|(g, s)| s.left.lock().is_empty() && !g.get_room_state().unwrap().reconnecting));
+        guests.iter().for_each(|(g, _)| leave_room(g));
+        leave_room(&host);
+    }
+
     // --- Basics ---------------------------------------------------------
 
     #[test]
@@ -2461,6 +2552,52 @@ mod tests {
         assert!(local.require_approval);
         assert_eq!(local.queue.len(), 1);
         assert!(local.banned.is_empty() && local.pending.is_empty());
+    }
+
+    /// Idle strangers fill the handshake slots, no further, and lose them
+    /// again after the handshake timeout.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_unfinished_handshakes_are_capped_and_expire() {
+        use tokio::io::AsyncReadExt;
+        let host = local_manager();
+        create_room(&host, noop_sink(), "Host".into()).await.unwrap();
+        let port = host.host.lock().as_ref().unwrap().port;
+        let connect = || TcpStream::connect(("127.0.0.1", port));
+        // True if the host closes the connection within `wait`.
+        async fn closed(stream: &mut TcpStream, wait: Duration) -> bool {
+            matches!(tokio::time::timeout(wait, stream.read(&mut [0u8; 1])).await, Ok(Ok(0) | Err(_)))
+        }
+
+        let mut idle = Vec::new();
+        for _ in 0..MAX_PENDING_HANDSHAKES {
+            idle.push(connect().await.unwrap());
+        }
+        let mut extra = connect().await.unwrap();
+        assert!(closed(&mut extra, Duration::from_secs(2)).await, "one over the cap is dropped at once");
+        assert!(!closed(&mut idle[0], Duration::from_millis(200)).await);
+        for stream in &mut idle {
+            assert!(closed(stream, JOIN_HANDSHAKE_TIMEOUT + Duration::from_secs(2)).await, "idle ones time out");
+        }
+        let mut after = connect().await.unwrap();
+        assert!(!closed(&mut after, Duration::from_millis(500)).await, "and free their slots");
+    }
+
+    /// A peer that stops reading can't park the writer for good.
+    #[tokio::test]
+    async fn test_writing_to_a_peer_that_stops_reading_gives_up() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _silent = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let (_read, mut write) = stream.into_split();
+        let cipher = local_manager().cipher(&generate_room_code());
+        let big = WireMessage::Rejected { user_id: "x".repeat(64 * 1024), reason: RejectReason::Banned };
+        let start = std::time::Instant::now();
+        let gave_up = tokio::time::timeout(WRITE_TIMEOUT * 3, async {
+            while write_sealed(&mut write, &cipher, &big).await {}
+        })
+        .await;
+        assert!(gave_up.is_ok());
+        assert!(start.elapsed() >= WRITE_TIMEOUT);
     }
 
     #[test]

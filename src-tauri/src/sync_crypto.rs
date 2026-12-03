@@ -22,10 +22,12 @@
 //! receiver accepts each (session, counter) once, within a sliding window. A
 //! new session must be within `MAX_CLOCK_SKEW` of the receiver's clock and
 //! newer than everything accepted from that sender before, so an earlier
-//! session cannot be switched back to. The state lives as long as the process
-//! (`ReplayGuard`, shared by every cipher of a room), across reconnects and
-//! handoffs. Limit: a freshly started app has no memory, and accepts a
-//! recording younger than `MAX_CLOCK_SKEW` once.
+//! session cannot be switched back to. The state is shared by every cipher of
+//! a room (`ReplayGuard`), across reconnects and handoffs, and each sender's
+//! newest timestamp is kept on disk (`ReplayStore`) so a restarted app still
+//! refuses what it saw. Limit: an app that never saw a recording (it wasn't
+//! running, or was just installed) accepts one younger than `MAX_CLOCK_SKEW`
+//! once.
 //!
 //! **No downgrade.** Protocol 4 shares no key, topic id or format with
 //! protocol 3 (Ed25519, 130-bit codes), and nothing here reads the old one.
@@ -287,11 +289,69 @@ impl SenderWindow {
     }
 }
 
+/// How often (in sender time) a sender's newest timestamp is written, and so
+/// the margin added when reading it back.
+const REPLAY_SAVE_MS: u64 = 1000;
+
+/// topic id -> sender -> newest accepted timestamp.
+type SeenRooms = HashMap<String, HashMap<String, u64>>;
+
+/// `ReplayGuard`s' memory across restarts. Only entries a recording could
+/// still pass the clock check with are kept.
+pub(crate) struct ReplayStore {
+    path: std::path::PathBuf,
+    rooms: Mutex<SeenRooms>,
+}
+
+impl ReplayStore {
+    /// An unreadable file means no memory, as on a first start.
+    pub(crate) fn load(path: std::path::PathBuf) -> Self {
+        let rooms = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        Self { path, rooms: Mutex::new(rooms) }
+    }
+
+    fn save(&self, topic: &str, sender: &str, ts: u64, new_session: bool) {
+        let mut rooms = self.rooms.lock();
+        let saved = rooms.get(topic).and_then(|r| r.get(sender)).copied();
+        if !new_session && saved.is_some_and(|saved| ts < saved + REPLAY_SAVE_MS) {
+            return;
+        }
+        let newest = saved.map_or(ts, |saved| saved.max(ts));
+        rooms.entry(topic.to_string()).or_default().insert(sender.to_string(), newest);
+        let oldest = now_ms().saturating_sub(MAX_CLOCK_SKEW_MS + REPLAY_SAVE_MS);
+        rooms.retain(|_, senders| {
+            senders.retain(|_, latest| *latest >= oldest);
+            !senders.is_empty()
+        });
+        let written = serde_json::to_vec(&*rooms)
+            .map_err(std::io::Error::from)
+            .and_then(|json| crate::secure_fs::write_private(&self.path, &json));
+        if let Err(e) = written {
+            log::warn!("[Oxitune] couldn't save replay protection state: {e}");
+        }
+    }
+}
+
 /// What has been accepted from each sender in one room.
 #[derive(Default)]
-pub(crate) struct ReplayGuard(Mutex<HashMap<String, SenderWindow>>);
+pub(crate) struct ReplayGuard(Mutex<HashMap<String, SenderWindow>>, Option<(Arc<ReplayStore>, String)>);
 
 impl ReplayGuard {
+    /// The guard of one room, remembering what an earlier run accepted.
+    pub(crate) fn stored(store: Arc<ReplayStore>, topic: &str) -> Self {
+        let senders = store.rooms.lock().get(topic).map_or_else(HashMap::new, |room| {
+            room.iter()
+                .map(|(sender, latest)| {
+                    // Anything it accepted but didn't write is within the margin.
+                    let latest = latest.saturating_add(REPLAY_SAVE_MS);
+                    let window = SenderWindow { since: latest.saturating_add(1), latest, ..SenderWindow::default() };
+                    (sender.clone(), window)
+                })
+                .collect()
+        });
+        Self(Mutex::new(senders), Some((store, topic.to_string())))
+    }
+
     /// Records the message; false if it is a replay or too old to tell.
     fn accept(&self, sender: &str, sid: u64, ctr: u64, ts: u64) -> bool {
         let now = now_ms();
@@ -301,6 +361,7 @@ impl ReplayGuard {
                 let ok = ts >= window.since && window.accept(ctr);
                 if ok {
                     window.latest = window.latest.max(ts);
+                    self.remember(sender, window.latest, false);
                 }
                 return ok;
             }
@@ -322,7 +383,14 @@ impl ReplayGuard {
             sender.to_string(),
             SenderWindow { sid, since, latest: ts, max: ctr, seen: 1, ..SenderWindow::default() },
         );
+        self.remember(sender, ts, true);
         true
+    }
+
+    fn remember(&self, sender: &str, ts: u64, new_session: bool) {
+        if let Some((store, topic)) = &self.1 {
+            store.save(topic, sender, ts, new_session);
+        }
     }
 }
 
@@ -686,6 +754,37 @@ mod tests {
         let sealed = tx.seal_msg(&hb("x")).unwrap();
         assert!(cipher(CODE, "rx").with_replay_guard(guard.clone()).open_msg(&sealed).is_some());
         assert!(cipher(CODE, "rx").with_replay_guard(guard).open_msg(&sealed).is_none());
+    }
+
+    /// Regression: a restarted app had no memory, and took a recording of the
+    /// session it had just been in.
+    #[test]
+    fn test_replay_state_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sync_replay.json");
+        let restart = || cipher(CODE, "rx").with_replay_guard(Arc::new(ReplayGuard::stored(
+            Arc::new(ReplayStore::load(path.clone())),
+            cipher(CODE, "rx").topic_id(),
+        )));
+        let tx = cipher(CODE, "tx");
+        let first = restart();
+        let recorded: Vec<_> = (0..3).map(|_| tx.seal_msg(&hb("x")).unwrap()).collect();
+        assert!(recorded.iter().all(|m| first.open_msg(m).is_some()));
+        drop(first);
+
+        let second = restart();
+        assert!(recorded.iter().all(|m| second.open_msg(m).is_none()), "recorded before the restart");
+        // The sender, still in the same session, gets through again.
+        std::thread::sleep(std::time::Duration::from_millis(REPLAY_SAVE_MS + 100));
+        assert!(second.open_msg(&tx.seal_msg(&hb("x")).unwrap()).is_some());
+        assert!(recorded.iter().all(|m| second.open_msg(m).is_none()));
+
+        // Entries too old to be replayed are dropped from the file.
+        let store = ReplayStore::load(path.clone());
+        store.save("old room", "someone", now_ms() - 2 * MAX_CLOCK_SKEW_MS, true);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("old room"));
+        std::fs::write(&path, b"garbage").unwrap();
+        assert!(restart().open_msg(&recorded[0]).is_some(), "a damaged file means no memory");
     }
 
     #[test]

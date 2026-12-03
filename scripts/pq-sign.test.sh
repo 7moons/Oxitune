@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tests scripts/pq-sign.sh end to end with throwaway keys. Needs OpenSSL 3.5+,
-# jq and minisign (CI runs it in an Alpine container).
+# jq, minisign and expect (CI runs it in an Alpine container).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
@@ -55,6 +55,46 @@ printf 'installer\n' > app.bin
 cp unsigned.json m.json; sign release other.pem m.json .; source_file "\"$update\"" "\"$official\""
 expect fail "signed by an unknown key" verify m.json
 cp unsigned.json m.json; sign release update.pem m.json . 0; expect fail "already expired" verify m.json
+
+# Refresh: the same release, signed again, only from a state that verifies.
+cp unsigned.json m.json; sign release update.pem m.json . 0
+expect fail "refresh with a key the app doesn't trust" sign refresh other.pem m.json . software.rs conf.json
+cp unsigned.json m.json; sign release update.pem m.json . 0
+before=$(jq -r '.release | fromjson | .platforms | tojson' m.json)
+expect ok "refresh of expired information" sign refresh update.pem m.json . software.rs conf.json
+expect ok "refreshed information is current" verify m.json 179
+[ "$(jq -r '.release | fromjson | .platforms | tojson' m.json)" = "$before" ] || expect ok "refresh keeps the files" false
+printf 'installeR\n' > app.bin
+expect fail "refresh after the installer changed" sign refresh update.pem m.json . software.rs conf.json
+printf 'installer\n' > app.bin
+expect fail "refresh of unsigned information" sign refresh update.pem unsigned.json . software.rs conf.json
+expect fail "longer than the app accepts" sign release update.pem m.json . 401
+
+# A passphrase-protected key, typed at a terminal.
+phrase='correct horse battery staple'
+cat > typed.exp <<EXP
+set timeout 60
+spawn -noecho bash $here/pq-sign.sh {*}\$argv
+expect {
+  -re "(?i)(pass ?phrase|password)\[^\n\]*:" { send "$phrase\r"; exp_continue }
+  eof
+}
+exit [lindex [wait] 3]
+EXP
+typed() { env -u PQ_SIGN_NO_PASSPHRASE expect typed.exp "$@"; }
+typed keygen locked.pem > typed.log
+locked=$(grep -o 'slh-dsa-sha2-256s:[A-Za-z0-9+/=]*' typed.log)
+expect ok "the private key is encrypted" grep -q 'BEGIN ENCRYPTED PRIVATE KEY' locked.pem
+expect fail "no plaintext key" grep -q 'BEGIN PRIVATE KEY' locked.pem
+expect fail "the passphrase is not echoed" grep -q "$phrase" typed.log
+expect ok "scrypt protects it" sh -c 'openssl asn1parse -in locked.pem | grep -qi scrypt'
+expect ok "only the owner reads it" test "$(stat -c %a locked.pem)" = 600
+expect fail "no partial file stays" sh -c 'ls locked.pem.partial.*'
+source_file "\"$locked\"" "\"$official\""
+cp unsigned.json m.json
+expect ok "signing with a typed passphrase" typed release locked.pem m.json .
+expect ok "and it verifies" verify m.json
+ln -s /nonexistent link.pem; expect fail "keygen refuses a symlink" sign keygen link.pem
 
 printf '{"format":1,"sequence":1,"expires":9999999999,"plugins":[]}' > index.json
 expect ok "registry signing" sign registry official.pem index.json

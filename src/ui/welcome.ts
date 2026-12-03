@@ -1,5 +1,6 @@
 import { showToast } from '../preload/ui/kit';
 import { tr } from './i18n';
+import { askToEnableRemote, guardRemoteToggle } from './remoteWarning';
 import { applyChoices, moveStep, toggleValue, WelcomeConfig, WELCOME_STEPS, WELCOME_TOGGLES } from './onboarding';
 import { closeWindow, initWindowChrome, onBeforeClose } from './window';
 
@@ -102,7 +103,8 @@ async function load(): Promise<void> {
     const el = $<HTMLInputElement>(field);
     if (!el) continue;
     el.checked = toggleValue(config ?? {}, field);
-    el.addEventListener('change', scheduleSave);
+    if (field === 'remote_enabled') guardRemoteToggle(el, askToEnableRemote, scheduleSave);
+    else el.addEventListener('change', scheduleSave);
   }
 }
 

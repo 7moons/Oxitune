@@ -97,7 +97,7 @@ jobs:
           releaseName: 'Oxitune ${{ steps.meta.outputs.tag }}'
           releaseBody: ${{ steps.meta.outputs.body }}
           releaseCommitish: ${{ github.sha }}
-          # A tag push makes a draft to publish by hand; a manual run publishes.
+          # Always a draft: the second signature is added offline before publishing.
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}

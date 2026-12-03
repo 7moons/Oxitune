@@ -11,6 +11,7 @@ import { initPluginsSection } from './plugins';
 import { normalizeProviders, ProviderSetting, renderProviderList } from './lyricsProviders';
 import { openLyricsCacheBrowser } from './lyricsCache';
 import { initStatsSection } from './stats';
+import { askToEnableRemote, guardRemoteToggle } from './remoteWarning';
 import { DeviceProfiles, OutputDevice, hasDeviceProfile, withDeviceProfile } from './eqDevices';
 
 interface AppConfig {
@@ -831,6 +832,8 @@ document.addEventListener('DOMContentLoaded', () => {
   const content = $('settings-content');
   content?.addEventListener('change', scheduleSave);
   content?.addEventListener('input', scheduleSave);
+  const remote = $<HTMLInputElement>('remote_enabled');
+  if (remote) guardRemoteToggle(remote, askToEnableRemote, scheduleSave);
 
   const presetSelect = $<HTMLSelectElement>('eq_preset');
   presetSelect?.addEventListener('change', () => {

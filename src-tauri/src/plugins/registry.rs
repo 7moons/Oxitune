@@ -28,7 +28,7 @@ pub const OFFICIAL_KEY: &str = "RWQ+DdEUe/BUIiUnj3ovEvBOs/mbG7mVy+1yR0/0VqkAAKX/
 
 pub fn official() -> Registry {
     let public_key = std::iter::once(&OFFICIAL_KEY).chain(software::OFFICIAL_PQ_KEYS).copied().collect::<Vec<_>>().join(" ");
-    Registry { url: OFFICIAL_URL.into(), public_key, name: String::new(), official: true }
+    Registry { url: OFFICIAL_URL.into(), public_key, name: String::new(), allow_classical: false, official: true }
 }
 
 /// The official registry installs nothing in a build without its SLH-DSA key:
@@ -49,6 +49,10 @@ pub struct Registry {
     pub public_key: String,
     #[serde(default)]
     pub name: String,
+    /// The user's explicit exception: this registry signs with minisign
+    /// (Ed25519) only. Without it, a registry needs an SLH-DSA key.
+    #[serde(default)]
+    pub allow_classical: bool,
     /// Built in, never read from the state file (a stored registry can't
     /// claim to be the official one).
     #[serde(default, skip_deserializing)]
@@ -91,12 +95,34 @@ pub struct RegistryIndex {
 
 /// The minisign key and the SLH-DSA keys, if the text names any. A malformed
 /// post-quantum key is an error, never ignored.
-fn keys(text: &str) -> Result<(String, Vec<software::PqKey>), String> {
+pub(crate) fn keys(text: &str) -> Result<(String, Vec<software::PqKey>), String> {
     let bad = || "plugins.error.badKey".to_string();
     let (minisign, pq) = software::split_keys(text);
     software::minisign_key(&minisign).ok_or_else(bad)?;
     let pq = pq.iter().map(|k| software::PqKey::parse(k).ok_or_else(bad)).collect::<Result<_, _>>()?;
     Ok((minisign, pq))
+}
+
+/// A user's registry without a post-quantum key is used only under the
+/// explicit exception. (The official one without a key can be listed but
+/// installs nothing, see `install_allowed`.)
+pub fn require_pq(reg: &Registry) -> Result<(), String> {
+    if !reg.official && !reg.allow_classical && keys(&reg.public_key)?.1.is_empty() {
+        return Err("plugins.error.pqRequired".into());
+    }
+    Ok(())
+}
+
+/// Whether `new` may replace the pinned key `old` in place: the same minisign
+/// key and every SLH-DSA key kept (adding one starts a rotation). Anything
+/// else means removing the registry and adding it again.
+pub fn keeps_pinned_key(old: &str, new: &str) -> bool {
+    let split = |text: &str| {
+        let (minisign, pq) = software::split_keys(text);
+        (minisign.lines().last().unwrap_or_default().to_string(), pq)
+    };
+    let ((old_minisign, old_pq), (new_minisign, new_pq)) = (split(old), split(new));
+    old_minisign == new_minisign && old_pq.iter().all(|k| new_pq.contains(k))
 }
 
 pub fn validate_registry(reg: &Registry) -> Result<(), String> {
@@ -172,6 +198,7 @@ async fn get_capped(url: &str, cap: usize, policy: Policy) -> Result<Vec<u8>, St
 /// Downloads and verifies a registry's index.
 pub async fn fetch_index(reg: &Registry) -> Result<RegistryIndex, String> {
     validate_registry(reg)?;
+    require_pq(reg)?;
     // The official registry is on GitHub Pages, which does post-quantum TLS;
     // a user's own registry may be anywhere.
     let policy = if reg.official { Policy::PqRequired } else { Policy::ClassicalException };
@@ -217,6 +244,19 @@ mod tests {
 
     fn key() -> String {
         String::from_utf8(fixture("test.pub")).unwrap()
+    }
+
+    /// A built and signed registry (`index.json`, `.minisig`, `.slhdsa` and
+    /// `key.txt` with both public keys), checked as the app would. For the
+    /// registry repository before publishing, and `scripts/release-rehearsal.sh`.
+    #[test]
+    #[ignore = "needs OXITUNE_REGISTRY_DIR"]
+    fn rehearsal_registry_directory_verifies() {
+        let dir = std::path::PathBuf::from(std::env::var("OXITUNE_REGISTRY_DIR").expect("OXITUNE_REGISTRY_DIR"));
+        let read = |f: &str| std::fs::read(dir.join(f)).unwrap();
+        let text = |f: &str| String::from_utf8(read(f)).unwrap();
+        let index = verify_index(&read("index.json"), &text("index.json.minisig"), Some(&read("index.json.slhdsa")), &text("key.txt")).unwrap();
+        println!("registry: sequence {:?}, {} plugins verify", index.sequence, index.plugins.len());
     }
 
     #[test]
@@ -275,7 +315,7 @@ mod tests {
 
     #[test]
     fn test_registries_must_be_https_with_a_real_key() {
-        let good = Registry { url: "https://example.com/index.json".into(), public_key: key(), name: String::new(), official: false };
+        let good = Registry { url: "https://example.com/index.json".into(), public_key: key(), name: String::new(), allow_classical: false, official: false };
         assert!(validate_registry(&good).is_ok());
         assert!(validate_registry(&Registry { url: "http://example.com/index.json".into(), ..good.clone() }).is_err());
         assert!(validate_registry(&Registry { public_key: "nope".into(), ..good }).is_err());
@@ -300,5 +340,30 @@ mod tests {
         assert_eq!(install_allowed(&minisign_only), Err("plugins.error.noProductionKey".into()));
         // A registry the user added is their own trust decision.
         assert!(install_allowed(&Registry { official: false, ..minisign_only }).is_ok());
+    }
+
+    #[test]
+    fn test_a_users_registry_needs_a_pq_key_unless_the_user_makes_an_exception() {
+        let classical = Registry { url: "https://example.com/index.json".into(), public_key: key(), name: String::new(), allow_classical: false, official: false };
+        assert_eq!(require_pq(&classical).unwrap_err(), "plugins.error.pqRequired");
+        assert!(require_pq(&Registry { allow_classical: true, ..classical.clone() }).is_ok());
+        let pq = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/pqc/slh.pub")).unwrap();
+        let hybrid = format!("{} {}", key().trim().lines().last().unwrap(), pq.trim());
+        assert!(require_pq(&Registry { public_key: hybrid, ..classical }).is_ok());
+        // Entries stored by 0.4.x carry no exception.
+        let stored: Registry = serde_json::from_str(r#"{"url":"https://example.com/index.json","public_key":"RWx"}"#).unwrap();
+        assert!(!stored.allow_classical);
+    }
+
+    #[test]
+    fn test_a_pinned_key_can_only_be_strengthened_in_place() {
+        let (a, b) = ("slh-dsa-sha2-256s:AAAA", "slh-dsa-sha2-256s:BBBB");
+        assert!(keeps_pinned_key("RWx", "RWx"));
+        assert!(keeps_pinned_key("RWx", &format!("RWx {a}")), "gains a PQ key");
+        assert!(keeps_pinned_key(&format!("RWx {a}"), &format!("RWx {a} {b}")), "rotation announced");
+        assert!(keeps_pinned_key("untrusted comment: k\nRWx", "RWx"));
+        assert!(!keeps_pinned_key(&format!("RWx {a}"), "RWx"), "PQ dropped");
+        assert!(!keeps_pinned_key(&format!("RWx {a}"), &format!("RWx {b}")), "PQ swapped");
+        assert!(!keeps_pinned_key("RWx", "RWy"));
     }
 }

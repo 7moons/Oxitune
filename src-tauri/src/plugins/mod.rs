@@ -461,6 +461,9 @@ impl PluginManager {
             self.update_state(|s| s.official_hidden = false);
             return Ok(index);
         }
+        self.check_pinned(&reg)?;
+        // No exception is kept for a key that has a post-quantum half.
+        let reg = Registry { allow_classical: reg.allow_classical && registry::keys(&reg.public_key)?.1.is_empty(), ..reg };
         let index = self.fetch_index(&reg).await?;
         let reg = Registry {
             name: if reg.name.trim().is_empty() { index.name.clone() } else { reg.name },
@@ -472,6 +475,15 @@ impl PluginManager {
             s.registries.push(reg);
         });
         Ok(index)
+    }
+
+    /// The key a registry was added with stays: see `keeps_pinned_key`.
+    fn check_pinned(&self, reg: &Registry) -> Result<(), String> {
+        let pinned = self.state.lock().registries.iter().find(|r| r.url == reg.url).map(|r| r.public_key.clone());
+        if pinned.is_some_and(|old| !registry::keeps_pinned_key(&old, &reg.public_key)) {
+            return Err("plugins.error.keyPinned".into());
+        }
+        Ok(())
     }
 
     /// A verified index that is not older than one already seen.
@@ -992,6 +1004,26 @@ mod tests {
         assert!(m.note_sequence(url, Some(5)).is_ok());
         assert!(m.note_sequence(url, Some(6)).is_ok());
         assert!(m.note_sequence(url, Some(5)).is_err());
+    }
+
+    #[test]
+    fn test_adding_a_registry_again_cannot_swap_or_weaken_its_key() {
+        let (_d, m) = manager();
+        let stored = Registry {
+            url: "https://example.com/index.json".into(),
+            public_key: "RWx slh-dsa-sha2-256s:AAAA".into(),
+            name: "x".into(),
+            allow_classical: false,
+            official: false,
+        };
+        m.update_state(|s| s.registries.push(stored.clone()));
+        let again = |key: &str| Registry { public_key: key.into(), allow_classical: true, ..stored.clone() };
+        // Refused before anything is fetched.
+        assert_eq!(m.check_pinned(&again("RWx")).unwrap_err(), "plugins.error.keyPinned");
+        assert_eq!(m.check_pinned(&again("RWy slh-dsa-sha2-256s:AAAA")).unwrap_err(), "plugins.error.keyPinned");
+        assert!(m.check_pinned(&stored).is_ok());
+        m.remove_registry(&stored.url);
+        assert!(m.check_pinned(&again("RWy")).is_ok(), "removing it is the deliberate way");
     }
 
     #[test]

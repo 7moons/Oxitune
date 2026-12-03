@@ -19,7 +19,9 @@ pub fn is_valid_room_code(code: &str) -> bool {
 }
 
 /// The room code in an `oxitune://join/<code>` link, or `None` for anything
-/// else (the OS hands us whatever argv holds, so every part is checked).
+/// else (the OS hands us whatever argv holds, so every part is checked). A
+/// code from before protocol 4 is passed on too, so the window can say why it
+/// can't be joined; `sync_crypto::parse_room_code` still refuses to join it.
 pub fn parse_join_link(url: &str) -> Option<String> {
     let url = url.trim();
     let rest = url.strip_prefix("oxitune://join/")?;
@@ -27,7 +29,11 @@ pub fn parse_join_link(url: &str) -> Option<String> {
     if code.len() > 64 || !code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return None;
     }
-    crate::sync_crypto::parse_room_code(&code).ok()
+    match crate::sync_crypto::parse_room_code(&code) {
+        Ok(code) => Some(code),
+        Err("sync.error.oldCode") => Some(code),
+        Err(_) => None,
+    }
 }
 
 pub fn invite_url(code: &str) -> String {
@@ -112,7 +118,11 @@ mod tests {
         assert_eq!(parse_join_link(&format!("oxitune://join/{}/", C.to_lowercase())), Some(C.into()));
         assert_eq!(parse_join_link(&format!("https://join/{C}")), None);
         assert_eq!(parse_join_link("oxitune://join/OXI-ABC"), None);
-        // Short codes aren't joinable.
+        // A 0.4.x code reaches the window, which explains; it stays unjoinable.
+        let old = "OXI-ABCDEFGHJKLMNPQRSTUVWXYZ23";
+        assert_eq!(parse_join_link(&format!("oxitune://join/{old}")), Some(old.into()));
+        assert!(!is_valid_room_code(old));
+        // Other short codes are ignored.
         assert_eq!(parse_join_link("oxitune://join/OXI-ABCDEFGH23"), None);
         // I, O, 0 and 1 are never in a code.
         assert_eq!(parse_join_link("oxitune://join/OXI-ABCDEFGHJKLMNPQRSTUVWXYI0ABCDEFGHJKLMNPQRSTUVWXYZ23"), None);

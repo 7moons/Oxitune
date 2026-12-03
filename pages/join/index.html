@@ -2,12 +2,11 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-5P6WN4ZrRQ9X3RYE9uBGuoRrzaD5wRPtKVlz1/p6gLg='; base-uri 'none'; form-action 'none'">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="robots" content="noindex">
   <meta name="referrer" content="no-referrer">
   <title>Listen along · Oxitune</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700&display=swap" rel="stylesheet">
   <style>
     :root {
       --bg: #030303;
@@ -87,6 +86,8 @@
     <section id="ok" hidden>
       <h1 data-t="title">Listen along</h1>
       <p data-t="body">Someone invited you to a Listen Together session in Oxitune.</p>
+      <p id="needs-new" data-t="needsNew" hidden>Needs Oxitune 0.5.0 or newer.</p>
+      <p id="needs-old" data-t="needsOld" hidden>This invite comes from Oxitune 0.4.x and works only there. With a newer version, ask the host to update and send a new invite.</p>
       <code class="code" id="code"></code>
       <div class="actions">
         <a class="btn btn-filled" id="open" href="#" data-t="open">Open in Oxitune</a>
@@ -106,6 +107,8 @@
       var PL = {
         title: 'Słuchaj razem',
         body: 'Ktoś zaprasza Cię do wspólnego słuchania w Oxitune.',
+        needsNew: 'Wymaga Oxitune 0.5.0 lub nowszego.',
+        needsOld: 'To zaproszenie pochodzi z Oxitune 0.4.x i działa tylko tam. Przy nowszej wersji poproś hosta o aktualizację i nowe zaproszenie.',
         open: 'Otwórz w Oxitune',
         copy: 'Kopiuj kod',
         copied: 'Skopiowano',
@@ -130,7 +133,11 @@
       } catch (e) {
         code = '';
       }
-      if (!/^OXI-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{52}$/.test(code)) {
+      // The length says which app version made the code. Both are passed to
+      // the app as they are; nothing converts one into the other.
+      var current = /^OXI-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{52}$/.test(code);
+      var old = /^OXI-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{26}$/.test(code);
+      if (!current && !old) {
         document.getElementById('bad').hidden = false;
         return;
       }
@@ -138,6 +145,7 @@
       var deepLink = 'oxitune://join/' + code;
       document.getElementById('code').textContent = code;
       document.getElementById('open').href = deepLink;
+      document.getElementById(current ? 'needs-new' : 'needs-old').hidden = false;
       document.getElementById('ok').hidden = false;
 
       var copyBtn = document.getElementById('copy');

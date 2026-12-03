@@ -7,6 +7,7 @@
  * Permissions are shown before every install and before any update that
  * asks for more.
  */
+import { hasPqKey, protectionOf } from './registryProtection';
 import { createEl } from '../utils/dom';
 import { openDialog, showToast } from '../preload/ui/kit';
 import { companionLocale, I18nKey, isI18nKey, tr } from './i18n';
@@ -48,6 +49,7 @@ interface Registry {
   url: string;
   public_key: string;
   name: string;
+  allow_classical: boolean;
   official: boolean;
 }
 
@@ -304,6 +306,25 @@ async function showAvailable(refresh: () => void): Promise<void> {
   }
 }
 
+function askToAllowClassical(allow: () => void): void {
+  openDialog({
+    id: 'oxitune-classical-registry',
+    title: tr('plugins.registry.classicalTitle'),
+    body: [document.createTextNode(tr('plugins.registry.classicalBody'))],
+    actions: [
+      { label: tr('plugins.registry.classicalCancel') },
+      {
+        label: tr('plugins.registry.allowClassical'),
+        filled: true,
+        onClick: (close) => {
+          close();
+          allow();
+        }
+      }
+    ]
+  });
+}
+
 function renderRegistries(registries: Registry[], refresh: () => void): void {
   const box = $('plugins-registries');
   if (!box) return;
@@ -315,7 +336,20 @@ function renderRegistries(registries: Registry[], refresh: () => void): void {
     if (r.official) title.append(createEl('span', { className: 'plugin-badge', text: tr('plugins.registry.officialBadge') }));
     text.append(title);
     text.append(createEl('span', { className: 'setting-desc mono', text: r.url }));
+    const protection = protectionOf(r);
+    text.append(createEl('span', { className: 'setting-desc', text: tr(`plugins.registry.protection.${protection}`) }));
     row.append(text);
+    if (protection === 'blocked') {
+      const allow = createEl('button', { className: 'btn btn-tonal', text: tr('plugins.registry.allowClassical') });
+      allow.addEventListener('click', () =>
+        askToAllowClassical(() => {
+          invoke('plugins_add_registry', { url: r.url, publicKey: r.public_key, name: r.name, allowClassical: true })
+            .then(refresh)
+            .catch((e) => showToast(errorText(e), { durationMs: 8000 }));
+        })
+      );
+      row.append(allow);
+    }
     const remove = createEl('button', { className: 'btn btn-tonal', text: tr('plugins.registry.remove') });
     remove.addEventListener('click', () => {
       invoke('plugins_remove_registry', { url: r.url }).then(refresh).catch((e) => showToast(errorText(e)));
@@ -423,15 +457,20 @@ export function initPluginsSection(): void {
     const url = $<HTMLInputElement>('registry-url');
     const key = $<HTMLInputElement>('registry-key');
     if (!url?.value.trim() || !key?.value.trim()) return;
-    try {
-      await invoke('plugins_add_registry', { url: url.value.trim(), publicKey: key.value.trim() });
-      url.value = '';
-      key.value = '';
-      showToast(tr('plugins.registry.added'));
-      refresh();
-    } catch (e) {
-      showToast(errorText(e), { durationMs: 8000 });
-    }
+    const add = async (allowClassical: boolean) => {
+      try {
+        await invoke('plugins_add_registry', { url: url.value.trim(), publicKey: key.value.trim(), allowClassical });
+        url.value = '';
+        key.value = '';
+        showToast(tr('plugins.registry.added'));
+        refresh();
+      } catch (e) {
+        showToast(errorText(e), { durationMs: 8000 });
+      }
+    };
+    // A key with no post-quantum half needs a yes of its own, every time.
+    if (hasPqKey(key.value)) await add(false);
+    else askToAllowClassical(() => void add(true));
   });
   $<HTMLSelectElement>('plugins-update-interval')?.addEventListener('change', (e) => {
     const hours = Number((e.target as HTMLSelectElement).value);

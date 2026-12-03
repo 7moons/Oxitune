@@ -154,7 +154,7 @@ update that asks for more.
 | Source | How it is trusted |
 | --- | --- |
 | The official registry, [7moons/oxitune-plugins](https://github.com/7moons/oxitune-plugins) | Built in; its index needs both a minisign and an SLH-DSA signature from keys built into Oxitune |
-| Registries you add | Settings → Plugins → Registries, with that registry's own public key |
+| Registries you add | Settings → Plugins → Registries, with that registry's own public keys, pinned; one without a post-quantum key stays blocked until you allow it |
 | A folder on disk | Developer mode only, with a warning |
 
 Every archive must match the checksum in its signed index, installs are atomic, network access is
@@ -199,7 +199,8 @@ when YouTube Music is your music player.
   links open in your browser.
 - **Listen Together.** A session code is `OXI-` plus 52 characters (260 random bits). HKDF-SHA-384
   derives the key and a public topic id from it; every message is encrypted with AES-256-GCM,
-  signed with the sender's ML-DSA-87 install key and protected against replay. Brokers and the
+  signed with the sender's ML-DSA-87 install key and protected against replay (also across
+  restarts). There is no forward secrecy: a code that leaks later opens recorded traffic. Brokers and the
   network see an opaque topic id, sizes, timing and IP addresses, never the code, the songs or the
   people.
   Versions with 26-character codes (0.4.x and older) can't join these sessions, or the other way
@@ -210,11 +211,13 @@ when YouTube Music is your music player.
   Updates and the official plugin registry need both a minisign (Ed25519) and an SLH-DSA-SHA2-256s
   signature. Oxitune is **not** quantum-resistant end to end: server certificates are classical,
   the YouTube Music page uses the system webview's own TLS, the phone remote is plain HTTP on your
-  network, plugin registries you add yourself may be signed with minisign only, build attestations
+  network, a registry you allow as classical-only is signed with minisign alone, build attestations
   are classical, and the first update from 0.4.x is still checked with Ed25519 alone.
 - **Phone remote.** Off by default. It listens on this PC's LAN address only (or every network if
   you choose), pairs through a token in the QR code that becomes a strict cookie, checks `Host` and
-  `Origin`, limits failed attempts and offers nothing but playback control.
+  `Origin`, limits failed attempts and offers nothing but playback control. It is plain HTTP:
+  someone watching your network can copy the cookie and control playback until you regenerate
+  the token. The app says so before turning it on.
 - **Updates and builds.** Updates carry a minisign and an SLH-DSA
   signature, both required ([`docs/updates.md`](docs/updates.md)). Releases are built by GitHub Actions
   with actions pinned to commit hashes and dependency checks (`cargo deny`, `bun audit`) on every
