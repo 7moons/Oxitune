@@ -2458,22 +2458,24 @@ mod tests {
     /// `unshare -rn sh -c 'ip link set lo up; ip link add d0 type dummy;
     /// ip addr add 10.9.0.1/24 broadcast 10.9.0.255 dev d0; ip link set d0 up;
     /// ip route add default dev d0; <test binary> --ignored --nocapture load_'`
+    /// On Windows it runs as is: `cargo test load_full -- --ignored --nocapture`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "load test: needs LAN broadcast"]
     async fn load_full_room_over_lan() {
+        // The counters come from /proc, so they are only reported on Linux.
         /// Bytes sent so far on every interface of this network namespace.
-        fn sent_bytes() -> u64 {
-            let table = std::fs::read_to_string("/proc/net/dev").unwrap();
-            table.lines().skip(2).filter_map(|l| l.split(':').nth(1)?.split_whitespace().nth(8)?.parse::<u64>().ok()).sum()
+        fn sent_bytes() -> Option<u64> {
+            let table = std::fs::read_to_string("/proc/net/dev").ok()?;
+            Some(table.lines().skip(2).filter_map(|l| l.split(':').nth(1)?.split_whitespace().nth(8)?.parse::<u64>().ok()).sum())
         }
-        fn cpu_ticks() -> u64 {
-            let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
-            let fields: Vec<&str> = stat.rsplit(')').next().unwrap().split_whitespace().collect();
-            fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
+        fn cpu_ticks() -> Option<u64> {
+            let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+            let fields: Vec<&str> = stat.rsplit(')').next()?.split_whitespace().collect();
+            Some(fields.get(11)?.parse::<u64>().ok()? + fields.get(12)?.parse::<u64>().ok()?)
         }
-        fn rss_kib() -> u64 {
-            let status = std::fs::read_to_string("/proc/self/status").unwrap();
-            status.lines().find_map(|l| l.strip_prefix("VmRSS:")?.split_whitespace().next()?.parse().ok()).unwrap()
+        fn rss_kib() -> Option<u64> {
+            let status = std::fs::read_to_string("/proc/self/status").ok()?;
+            status.lines().find_map(|l| l.strip_prefix("VmRSS:")?.split_whitespace().next()?.parse().ok())
         }
         const SECONDS: u32 = 60;
 
@@ -2511,14 +2513,18 @@ mod tests {
             total += sent.elapsed();
             tokio::time::sleep(Duration::from_secs(1).saturating_sub(sent.elapsed())).await;
         }
-        // Linux reports ticks of 1/100 s.
-        let cpu_percent = (cpu_ticks() - cpu) as f64 / f64::from(SECONDS);
-        println!(
-            "fan-out to all: mean {:?}, worst {worst:?} (polled every 10 ms); {:.1} kB/s on the wire for the whole room; {cpu_percent:.1}% of one core for all {MAX_MEMBERS} endpoints; RSS +{} MiB",
-            total / SECONDS,
-            (sent_bytes() - bytes) as f64 / f64::from(SECONDS) / 1000.0,
-            (rss_kib() - rss_before) / 1024,
-        );
+        println!("fan-out to all: mean {:?}, worst {worst:?} (polled every 10 ms)", total / SECONDS);
+        if let (Some(sent_before), Some(cpu_before), Some(rss_start), Some(sent_now), Some(cpu_now), Some(rss_now)) =
+            (bytes, cpu, rss_before, sent_bytes(), cpu_ticks(), rss_kib())
+        {
+            // Linux reports ticks of 1/100 s.
+            println!(
+                "{:.1} kB/s on the wire for the whole room; {:.1}% of one core for all {MAX_MEMBERS} endpoints; RSS +{} MiB",
+                (sent_now - sent_before) as f64 / f64::from(SECONDS) / 1000.0,
+                (cpu_now - cpu_before) as f64 / f64::from(SECONDS),
+                rss_now.saturating_sub(rss_start) / 1024,
+            );
+        }
 
         assert_eq!(host.get_room_state().unwrap().members.len(), MAX_MEMBERS, "nobody dropped");
         assert!(guests.iter().all(|(g, s)| s.left.lock().is_empty() && !g.get_room_state().unwrap().reconnecting));
