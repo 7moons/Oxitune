@@ -978,7 +978,7 @@ mod tests {
         let m = PluginManager::new(m.root.clone());
         let regs = m.registries();
         assert_eq!(regs.len(), 2);
-        assert_eq!(regs[0].public_key, registry::OFFICIAL_KEY, "the official URL always uses the built-in key");
+        assert_eq!(regs[0].public_key, registry::official().public_key, "the official URL always uses the built-in keys");
         assert!(!regs[1].official, "`official` is never read from disk");
     }
 

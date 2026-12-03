@@ -33,8 +33,12 @@ pub const UPDATE_CONTEXT: &[u8] = b"oxitune-update-v1";
 /// **An empty list disables the mechanism** (no in-app updates, no installs
 /// from the official registry): there is no fallback to Ed25519 alone, and
 /// the release workflow refuses to build (`scripts/pq-sign.sh gate`).
-pub const UPDATE_PQ_KEYS: &[&str] = &[];
-pub const OFFICIAL_PQ_KEYS: &[&str] = &[];
+pub const UPDATE_PQ_KEYS: &[&str] = &[
+    "slh-dsa-sha2-256s:ACoHChX1eYyKZjknMADYhQvpAwlxPPzWP/pRSDtdmecUAWOjGqIVtynFM/8OunbQjd7b0vvWZu/CgLMcL2rqTA==",
+];
+pub const OFFICIAL_PQ_KEYS: &[&str] = &[
+    "slh-dsa-sha2-256s:mZERRKUln0hdkALE/fuK5vrecxri5xVvYlGyTGjpd2/1GZeWyoaMjadxGY8/QuvPwF6d1K4Qke1emNvCn7wvZw==",
+];
 
 pub struct PqKey(slh::PublicKey);
 
