@@ -532,7 +532,7 @@ mod tests {
     }
 
     fn hb(id: &str) -> WireMessage {
-        WireMessage::Heartbeat { user_id: id.into() }
+        WireMessage::Heartbeat { user_id: id.into(), sent_ms: 0, echoes: Vec::new() }
     }
 
     #[test]
@@ -578,7 +578,7 @@ mod tests {
         assert!(!a.topic_id().to_uppercase().contains("ABCDEFGHJK"));
         let opened = b.open_msg(&a.seal_msg(&hb("x")).unwrap()).unwrap();
         assert_eq!(opened.sender, Identity::for_test("a").client_hash());
-        assert!(matches!(opened.msg, WireMessage::Heartbeat { ref user_id } if user_id == "x"));
+        assert!(matches!(opened.msg, WireMessage::Heartbeat { ref user_id, .. } if user_id == "x"));
     }
 
     #[test]
@@ -702,6 +702,7 @@ mod tests {
                 current_time_secs: 123.456,
                 is_playing: true,
                 timestamp_ms: now_ms(),
+                host_clock_offset_ms: None,
             },
         };
         const N: u32 = 2000;

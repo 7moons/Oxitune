@@ -19,10 +19,12 @@
 //! everyone else reconnects to it; if the host vanishes, the successor takes
 //! over once the old host can't be reached.
 
+mod clock;
 mod features;
 pub(crate) use features::votes_needed;
 
 pub use features::{parse_video_id, REACTIONS};
+pub use clock::ClockEcho;
 pub(crate) use features::pick_successor;
 
 use crate::sync_crypto::{Identity, Opened, ReplayGuard, ReplayStore, RoomCipher};
@@ -90,6 +92,7 @@ const ERR_NOT_IN_ROOM: &str = "sync.error.notInRoom";
 const ERR_NOT_HOST: &str = "sync.error.notHost";
 const ERR_NOT_ALLOWED: &str = "sync.error.notAllowed";
 const ERR_NO_SUCH_MEMBER: &str = "sync.error.noSuchMember";
+const ERR_MEMBER_SILENT: &str = "sync.error.memberSilent";
 const ERR_HOST_GONE: &str = "sync.error.hostGone";
 
 /// Reads one `\n`-terminated line of at most `MAX_LINE_LEN` bytes into `buf`,
@@ -276,6 +279,9 @@ pub struct SyncPlaybackState {
     pub current_time_secs: f64,
     pub is_playing: bool,
     pub timestamp_ms: u64,
+    /// Guest only, set locally: host clock minus ours.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_clock_offset_ms: Option<i64>,
 }
 
 impl SyncPlaybackState {
@@ -419,7 +425,15 @@ pub(crate) enum WireMessage {
     Ack,
     /// Liveness ping, both directions, every
     /// `LivenessConfig::heartbeat_interval`.
-    Heartbeat { user_id: String },
+    Heartbeat {
+        user_id: String,
+        /// Guest: when this was sent, by its clock. Host: likewise.
+        #[serde(default)]
+        sent_ms: u64,
+        /// Host: guest heartbeats heard since the last one (see `clock`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        echoes: Vec<ClockEcho>,
+    },
     /// Guest -> host: a playback request for the whole room.
     Control { user_id: String, action: SyncControl },
     /// Host -> the guest whose `Join` was turned away.
@@ -701,6 +715,10 @@ pub struct SyncRoomManager {
     /// Replay state by room topic, outliving reconnects and handoffs.
     replay: Mutex<HashMap<String, Arc<ReplayGuard>>>,
     replay_store: Option<Arc<ReplayStore>>,
+    /// Host: guest heartbeats to send back with the next ping.
+    echoes: Mutex<clock::PendingEchoes>,
+    /// Guest: the host's clock compared with ours.
+    clock: Mutex<clock::ClockSync>,
 }
 
 impl Default for SyncRoomManager {
@@ -748,6 +766,8 @@ impl SyncRoomManager {
             internet_enabled,
             identity: Arc::new(Identity::generate()),
             host_book: Mutex::new(HostBook::default()),
+            echoes: Mutex::default(),
+            clock: Mutex::default(),
             replay: Mutex::new(HashMap::new()),
             replay_store: None,
         }
@@ -947,6 +967,20 @@ impl SyncRoomManager {
         }
     }
 
+    /// A member's ping: it is alive, and its send time goes back to it.
+    pub(crate) fn note_guest_heartbeat(&self, member_id: &str, sent_ms: u64) {
+        self.touch_member(member_id);
+        if self.last_seen.lock().contains_key(member_id) {
+            self.echoes.lock().heard(member_id, sent_ms, now_ms());
+        }
+    }
+
+    /// Whether a member has missed more than one ping.
+    pub(crate) fn is_silent(&self, member_id: &str) -> bool {
+        let limit = self.liveness.heartbeat_interval * 2;
+        self.last_seen.lock().get(member_id).is_some_and(|seen| seen.elapsed() > limit)
+    }
+
     /// Removes every member silent for longer than the liveness timeout and
     /// returns the updated room if anyone was removed.
     pub(crate) fn evict_stale_members(&self) -> Option<RoomState> {
@@ -1007,6 +1041,10 @@ impl SyncRoomManager {
     pub(crate) fn handle_guest_message(&self, member_id: &str, msg: WireMessage, sink: &Arc<dyn SyncEventSink>) {
         self.touch_member(member_id);
         let result = match msg {
+            WireMessage::Heartbeat { sent_ms, .. } => {
+                self.note_guest_heartbeat(member_id, sent_ms);
+                Ok(())
+            }
             WireMessage::Control { action, .. } => {
                 self.handle_guest_control(member_id, action, sink);
                 Ok(())
@@ -1484,7 +1522,8 @@ async fn host_liveness_loop(manager: Arc<SyncRoomManager>, sink: Arc<dyn SyncEve
         let Some(host_id) = manager.state.lock().as_ref().map(|r| r.current_user_id.clone()) else {
             return;
         };
-        manager.broadcast_to_peers(&WireMessage::Heartbeat { user_id: host_id });
+        let echoes = manager.echoes.lock().take();
+        manager.broadcast_to_peers(&WireMessage::Heartbeat { user_id: host_id, sent_ms: now_ms(), echoes });
         if let Some(room) = manager.evict_stale_members() {
             manager.announce_room(&room, &sink);
         }
@@ -1718,6 +1757,11 @@ async fn connect_to_host(
     Ok(local_room)
 }
 
+/// A guest's ping, stamped with the time it leaves.
+pub(crate) fn heartbeat(user_id: &str) -> WireMessage {
+    WireMessage::Heartbeat { user_id: user_id.to_string(), sent_ms: now_ms(), echoes: Vec::new() }
+}
+
 /// TCP guest side: pings the host every interval and forwards the outbox.
 /// Owns the write half, so when this task ends the connection's sending side
 /// closes and the host sees the guest go.
@@ -1733,7 +1777,7 @@ async fn guest_writer_loop(
     ticker.tick().await; // immediate; the Join just proved we're alive
     loop {
         let msg = tokio::select! {
-            _ = ticker.tick() => WireMessage::Heartbeat { user_id: user_id.clone() },
+            _ = ticker.tick() => heartbeat(&user_id),
             next = outbox.recv() => match next {
                 Some(msg) => msg,
                 None => return,
@@ -1783,7 +1827,15 @@ pub(crate) fn apply_host_message(
             }
             None => Some(None), // a newer session owns the state now
         },
-        WireMessage::Playback { state } => {
+        WireMessage::Heartbeat { sent_ms, echoes, .. } => {
+            let now = now_ms();
+            if let Some(echo) = echoes.iter().find(|e| e.user_id == my_id) {
+                manager.clock.lock().add(generation, echo.sent_ms, echo.received_ms, sent_ms, now);
+            }
+            None
+        }
+        WireMessage::Playback { mut state } => {
+            state.host_clock_offset_ms = manager.clock.lock().offset_ms(generation);
             if !manager.apply_remote_playback(state.clone(), generation) {
                 return Some(None);
             }
@@ -2178,6 +2230,11 @@ pub fn queue_take_next(manager: &Arc<SyncRoomManager>, sink: &Arc<dyn SyncEventS
 /// Host: gives the room to `member_id` and rejoins it as a guest.
 pub fn transfer_host(manager: &Arc<SyncRoomManager>, sink: Arc<dyn SyncEventSink>, member_id: &str) -> Result<(), String> {
     let handoff = manager.handoff_message(Some(member_id))?;
+    // Handing the room to someone whose connection just dropped would leave
+    // it without a host, long before the liveness check removes them.
+    if manager.is_silent(member_id) {
+        return Err(ERR_MEMBER_SILENT.into());
+    }
     let last_room = manager.get_room_state().ok_or(ERR_NOT_IN_ROOM)?;
     manager.broadcast_to_peers(&handoff);
     stop_hosting(manager);
@@ -2379,6 +2436,7 @@ mod tests {
             current_time_secs: 1.0,
             is_playing: true,
             timestamp_ms: now_ms(),
+            host_clock_offset_ms: None,
         }
     }
 
@@ -3105,6 +3163,39 @@ mod tests {
         assert!(guest.host_port().is_none());
         assert!(sink.left.lock().is_empty());
         fake.abort();
+    }
+
+    /// Regression: confirming a hand-over to someone whose connection had
+    /// just dropped left the room without a host and said nothing.
+    #[test]
+    fn test_no_hand_over_to_a_silent_member() {
+        let host = local_install("install-of-host");
+        let mut room = room_with(&[("host", true), ("gone", false)]);
+        room.is_host = true;
+        host.set_local_room(room);
+        let silent_since = Instant::now() - host.liveness.heartbeat_interval * 3;
+        host.last_seen.lock().insert("gone".into(), silent_since);
+
+        assert_eq!(transfer_host(&host, noop_sink(), "gone"), Err(ERR_MEMBER_SILENT.to_string()));
+        assert!(host.get_room_state().unwrap().is_host);
+        assert_eq!(transfer_host(&host, noop_sink(), "nobody"), Err(ERR_NO_SUCH_MEMBER.to_string()));
+    }
+
+    /// Guest pings come back in the host's, and give the guest the offset
+    /// between the two clocks (none here: one machine).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_guest_measures_the_host_clock() {
+        let host = fast_manager();
+        let guest = fast_manager();
+        create_room(&host, noop_sink(), "Host".to_string()).await.unwrap();
+        lan_join(&guest, noop_sink(), &host, "Me").await.unwrap();
+        let generation = guest.session_gen.load(Ordering::SeqCst);
+        let measured = || guest.clock.lock().offset_ms(generation);
+
+        assert!(wait_until(|| measured().is_some(), Duration::from_secs(5)).await);
+        assert!(measured().unwrap().abs() < 100, "{:?}", measured());
+        leave_room(&guest);
+        end_room(&host);
     }
 
     // --- Protocol 3: who may speak for whom -----------------------------

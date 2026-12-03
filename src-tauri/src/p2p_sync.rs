@@ -23,7 +23,7 @@
 use crate::crypto::tls;
 use crate::sync_crypto::{Opened, RoomCipher};
 use crate::sync_room::{
-    generate_user_id, PEER_QUEUE, guest_ended, apply_host_message, host_state_trusted, GuestEnd, JoinDecision, JoinRequest, LeaveReason,
+    generate_user_id, heartbeat, PEER_QUEUE, guest_ended, apply_host_message, host_state_trusted, GuestEnd, JoinDecision, JoinRequest, LeaveReason,
     RejectReason, RoomState, RoomStateWire, SyncEventSink, SyncRoomManager, WireMessage, APPROVAL_TIMEOUT,
     ERR_NOT_FOUND, PROTOCOL_VERSION,
 };
@@ -358,8 +358,8 @@ async fn run_host_loop(
                                     Err(reason) => reply(&user_id, &WireMessage::Rejected { user_id: user_id.clone(), reason }),
                                 }
                             }
-                            WireMessage::Heartbeat { user_id } if manager.member_is(&user_id, &sender) => {
-                                manager.touch_member(&user_id)
+                            WireMessage::Heartbeat { user_id, sent_ms, .. } if manager.member_is(&user_id, &sender) => {
+                                manager.note_guest_heartbeat(&user_id, sent_ms)
                             }
                             WireMessage::Leave { user_id } => {
                                 if manager.pending_is(&user_id, &sender) {
@@ -629,7 +629,6 @@ async fn run_guest_loop(
     let guest_topic = room_topic_guest(cipher.topic_id(), &my_user_id);
     let broadcast_topic = room_topic_broadcast(cipher.topic_id());
     let host_topic = room_topic_host(cipher.topic_id());
-    let heartbeat = WireMessage::Heartbeat { user_id: my_user_id.clone() };
     let mut ticker = tokio::time::interval(manager.liveness.heartbeat_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_heard = Instant::now();
@@ -651,7 +650,7 @@ async fn run_guest_loop(
                     log::info!("Listen Together: host silent");
                     break GuestEnd::Left(LeaveReason::Lost);
                 }
-                if let Some(payload) = cipher.seal_msg(&heartbeat) {
+                if let Some(payload) = cipher.seal_msg(&heartbeat(&my_user_id)) {
                     let _ = client.try_publish(&host_topic, QoS::AtMostOnce, false, payload);
                 }
                 continue;
@@ -925,6 +924,7 @@ mod tests {
                 current_time_secs: 42.0,
                 is_playing: true,
                 timestamp_ms: 2000,
+                host_clock_offset_ms: None,
             },
         );
         assert!(eventually(|| guest_manager.get_room_state().and_then(|r| r.playback_state).is_some()).await);

@@ -80,10 +80,31 @@ with `load_full_room_over_lan` (`src-tauri/src/sync_room.rs`): 15 guests found
 the host and joined, the 17th member was refused, every update reached everyone
 (mean 36 ms, worst 170 ms), about 210 kB/s on the wire for the whole room.
 
-Also seen, cause not established, check by hand: after a pause under the new
-host, clicking the play button (host and guest) and MPRIS `Play` did not
-resume, while the space key on the host resumed both. A "hand over" dialog left
-open while that listener dropped did nothing when confirmed, with no message.
+After that run, in the code (not yet repeated with two app instances):
+
+- The guest now measures the host's clock through the heartbeats, corrects any
+  offset above 80 ms (was 250 ms), and seeks if a catch-up has no effect.
+- `PlayerBridge` play and pause call YouTube's player instead of clicking its
+  button. Seen before: after a pause under a new host, the play button and
+  MPRIS `Play` did not resume, while the space key did. **Check by hand**,
+  including the button on the page itself, which is YouTube's own.
+- A hand-over to a silent or departed listener is refused with a message.
+
+Measure drift only with an audio device or a null sink: without one, each
+playback rate change loses 50 to 230 ms in WebKitGTK.
+
+Real-player simulation of the drift change (two YouTube Music pages running the
+real controller, messages relayed with 40 ms latency and 20 ms jitter, virtual
+display, null audio sink, two 95 s runs each, old and new alternated):
+
+| Per segment (start, seek, play, seek) | Old | New |
+|---------------------------------------|-----|-----|
+| Mean of the settled median offsets | 173 ms | 112 ms |
+| Segments that got under 100 ms | 2 of 8 | 7 of 8 |
+
+**Under 100 ms is not held reliably.** Under higher machine load the offset also
+jumped to about 1 s for several seconds with both controllers. This does not
+replace a run on two machines with sound.
 
 **Not verified:** everything under "Windows"; two physical machines (LAN
 through real firewalls, sound, drift); a real 0.4.x build against 0.5.0; an

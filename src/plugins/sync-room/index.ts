@@ -16,6 +16,8 @@ export interface SyncPlaybackPayload {
   current_time_secs: number;
   is_playing: boolean;
   timestamp_ms: number;
+  /** Host clock minus ours, measured by the backend; absent until it has. */
+  host_clock_offset_ms?: number | null;
 }
 
 export interface RoomMemberPayload {
@@ -120,9 +122,15 @@ const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
  * rebuffer, and the rebuffer itself leaves the guest behind again. */
 const SEEK_DRIFT_SECS = 2.0;
 /** Drift that starts a catch-up, and drift at which it ends. The gap keeps
- * measurement noise from toggling it. */
-const START_CATCH_UP_SECS = 0.25;
-const END_CATCH_UP_SECS = 0.05;
+ * measurement noise (about 50 ms with a real player) from toggling it. What
+ * stays below the first is never corrected: it bounds how far off a guest
+ * can settle. */
+const START_CATCH_UP_SECS = 0.08;
+const END_CATCH_UP_SECS = 0.02;
+/** Rates are whole steps of this. Each change of playbackRate can cost the
+ * pipeline some playback (up to 0.2 s with no audio device), so a rate that
+ * follows every wobble of the measurement may never catch up. */
+const RATE_STEP = 0.025;
 /** Aim to close the gap over about this long, never more than
  * MAX_RATE_DELTA off normal speed. */
 const CATCH_UP_OVER_SECS = 3;
@@ -210,9 +218,79 @@ export function computeSyncAction(payload: SyncPlaybackPayload, local: LocalPlay
   if (Math.abs(drift) > SEEK_DRIFT_SECS) {
     action.seekTo = clampBeforeEnd(target, local.duration);
   } else if (Math.abs(drift) > (local.correcting ? END_CATCH_UP_SECS : START_CATCH_UP_SECS)) {
-    action.playbackRate = 1 + Math.max(-MAX_RATE_DELTA, Math.min(MAX_RATE_DELTA, drift / CATCH_UP_OVER_SECS));
+    const wanted = Math.min(MAX_RATE_DELTA, Math.abs(drift) / CATCH_UP_OVER_SECS);
+    action.playbackRate = 1 + Math.sign(drift) * Math.max(1, Math.round(wanted / RATE_STEP)) * RATE_STEP;
   }
   return action;
+}
+
+/** A catch-up that closed less than this share of what its rate promises
+ * over STALL_WINDOW_MS isn't working: the player can keep reporting the new
+ * playbackRate while it plays at normal speed. Only a seek was seen to free
+ * it, worth its gap once the guest is this far off. */
+const STALL_WINDOW_MS = 5000;
+const STALL_MIN_SHARE = 0.3;
+const STALL_SEEK_DRIFT_SECS = 0.3;
+const STALL_SEEK_EVERY_MS = 20_000;
+
+export class CatchUpWatch {
+  private start: { atMs: number; drift: number } | null = null;
+  private seekedAtMs = -Infinity;
+
+  /** `rate` is what the guest is playing at now. True: seek instead. */
+  public stalled(driftSecs: number, rate: number, now: number): boolean {
+    const start = this.start;
+    if (rate === 1 || !start || Math.sign(start.drift) !== Math.sign(driftSecs)) {
+      this.start = rate === 1 ? null : { atMs: now, drift: driftSecs };
+      return false;
+    }
+    const elapsed = now - start.atMs;
+    if (elapsed < STALL_WINDOW_MS) return false;
+    const promised = (Math.abs(rate - 1) * elapsed) / 1000;
+    const closed = Math.abs(start.drift) - Math.abs(driftSecs);
+    this.start = { atMs: now, drift: driftSecs };
+    if (closed >= promised * STALL_MIN_SHARE) return false;
+    if (Math.abs(driftSecs) < STALL_SEEK_DRIFT_SECS || now - this.seekedAtMs < STALL_SEEK_EVERY_MS) return false;
+    this.seekedAtMs = now;
+    this.start = null;
+    return true;
+  }
+
+  public reset(): void {
+    this.start = null;
+  }
+}
+
+/** How often a guest writes its drift to the local log. */
+const DRIFT_REPORT_MS = 30_000;
+
+/** Local diagnostics: how far off the guest has been lately. Positions and
+ * times only, nothing about the room or the music. */
+export class DriftReport {
+  private drifts: number[] = [];
+  private seeks = 0;
+  private sinceMs: number | null = null;
+
+  /** `driftSecs`: host minus guest. Returns a line to log when one is due. */
+  public record(driftSecs: number, seeked: boolean, clockMeasured: boolean, now: number): string | null {
+    this.sinceMs ??= now;
+    if (seeked) this.seeks++;
+    else this.drifts.push(Math.abs(driftSecs) * 1000);
+    if (now - this.sinceMs < DRIFT_REPORT_MS) return null;
+    const sorted = this.drifts.sort((a, b) => a - b);
+    const at = (q: number) => (sorted.length ? Math.round(sorted[Math.ceil(sorted.length * q) - 1]) : 0);
+    const line =
+      `guest: drift median ${at(0.5)} ms, p95 ${at(0.95)} ms, ${this.seeks} seeks, ` +
+      `host clock ${clockMeasured ? 'measured' : 'estimated'}`;
+    this.reset();
+    return line;
+  }
+
+  public reset(): void {
+    this.drifts = [];
+    this.seeks = 0;
+    this.sinceMs = null;
+  }
 }
 
 /**
@@ -221,8 +299,8 @@ export function computeSyncAction(payload: SyncPlaybackPayload, local: LocalPlay
  * skew plus delivery time. The smallest value seen lately is the skew plus
  * the fastest delivery; subtracting it leaves how much slower than the
  * fastest this message was. What it can't see is the fastest delivery
- * itself: a few ms on a LAN, tens over MQTT, well under the catch-up
- * threshold. Trusting the host's clock directly put guests up to a second
+ * itself (a few ms on a LAN, 40 to 200 ms over MQTT), so this is only used
+ * until the backend has measured the clock offset. Trusting the host's clock directly put guests up to a second
  * off whenever the clocks disagreed.
  */
 export class TransitEstimator {
@@ -363,6 +441,8 @@ export class RoomSyncController {
   /** Guest: the song we last played to (nearly) the end. */
   private finished: { videoId: string; duration: number; atMs: number } | null = null;
   /** Guest: speed catch-up in progress, and what to restore after it. */
+  private driftReport = new DriftReport();
+  private catchUpWatch = new CatchUpWatch();
   private rateCorrection: { video: HTMLVideoElement; rate: number; preservesPitch: boolean } | null = null;
 
   public setRoomState(inRoom: boolean, isHost: boolean, canControl = true) {
@@ -376,6 +456,8 @@ export class RoomSyncController {
     this.pendingNav = null;
     this.lastBroadcast = null;
     this.transit.reset();
+    this.driftReport.reset();
+    this.catchUpWatch.reset();
     this.newestPayloadMs = null;
     this.hostVideoId = null;
     this.ownNavs.clear();
@@ -406,7 +488,9 @@ export class RoomSyncController {
     if (!this.isGuest() || isAdPlaying()) return;
     if (isStalePayload(payload.timestamp_ms, this.newestPayloadMs)) return;
     this.newestPayloadMs = payload.timestamp_ms;
-    const transitSecs = this.transit.transitSecs(payload.timestamp_ms, now);
+    const estimated = this.transit.transitSecs(payload.timestamp_ms, now);
+    const offset = payload.host_clock_offset_ms;
+    const transitSecs = typeof offset === 'number' ? (now + offset - payload.timestamp_ms) / 1000 : estimated;
     if (VIDEO_ID_RE.test(payload.video_id)) this.hostVideoId = payload.video_id;
 
     const requested = this.requestedVideo;
@@ -465,6 +549,17 @@ export class RoomSyncController {
 
     if (action.setPlaying === true) PlayerBridge.play();
     else if (action.setPlaying === false) PlayerBridge.pause();
+
+    if (payload.is_playing && !local.paused) {
+      const target = payload.current_time_secs + Math.min(MAX_TRANSIT_SECS, Math.max(0, transitSecs));
+      const rate = this.rateCorrection ? video.playbackRate : 1;
+      if (action.seekTo === null && this.catchUpWatch.stalled(target - local.currentTime, rate, now)) {
+        pageLog('warn', 'sync', `guest: catching up has no effect; ${playerSnapshot()}`);
+        action.seekTo = clampBeforeEnd(target, local.duration);
+      }
+      const line = this.driftReport.record(target - local.currentTime, action.seekTo !== null, typeof offset === 'number', now);
+      if (line) pageLog('info', 'sync', line);
+    }
 
     if (action.seekTo !== null) {
       this.endRateCorrection();

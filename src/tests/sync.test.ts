@@ -50,7 +50,7 @@ describe('computeSyncAction', () => {
   });
 
   test('in sync: nothing to do', () => {
-    expect(computeSyncAction(payload(), local({ currentTime: 50.1 }), 0.2)).toEqual({
+    expect(computeSyncAction(payload(), local({ currentTime: 50.15 }), 0.2)).toEqual({
       navigateTo: null,
       setPlaying: null,
       seekTo: null,
@@ -87,17 +87,14 @@ describe('computeSyncAction', () => {
     expect(slightlyBehind.playbackRate).toBeCloseTo(1.1, 5);
     const ahead = computeSyncAction(payload(), local({ currentTime: 50.3 }), 0);
     expect(ahead.playbackRate).toBeCloseTo(0.9, 5);
-    const barelyAhead = computeSyncAction(payload(), local({ currentTime: 50.27 }), 0);
-    expect(barelyAhead.playbackRate).toBeCloseTo(0.91, 5);
+    const barelyAhead = computeSyncAction(payload(), local({ currentTime: 50.12 }), 0);
+    expect(barelyAhead.playbackRate).toBeCloseTo(0.95, 5); // -4% rounds to two steps
   });
 
   test('catch-up keeps going until nearly exact, but does not start on noise', () => {
-    expect(computeSyncAction(payload(), local({ currentTime: 49.9 }), 0).playbackRate).toBe(1);
-    expect(computeSyncAction(payload(), local({ currentTime: 49.9, correcting: true }), 0).playbackRate).toBeCloseTo(
-      1 + 0.1 / 3,
-      5
-    );
-    expect(computeSyncAction(payload(), local({ currentTime: 49.97, correcting: true }), 0).playbackRate).toBe(1);
+    expect(computeSyncAction(payload(), local({ currentTime: 49.95 }), 0).playbackRate).toBe(1);
+    expect(computeSyncAction(payload(), local({ currentTime: 49.95, correcting: true }), 0).playbackRate).toBeCloseTo(1.025, 5);
+    expect(computeSyncAction(payload(), local({ currentTime: 49.99, correcting: true }), 0).playbackRate).toBe(1);
   });
 
   test('paused host ignores transit time and speed', () => {
