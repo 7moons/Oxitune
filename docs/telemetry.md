@@ -37,16 +37,13 @@ the address. Cloudflare's own handling of the address follows its policy.
 
 Code: [src-tauri/src/telemetry.rs](../src-tauri/src/telemetry.rs).
 
-## Turning it on for a release (maintainers)
+## Server (maintainers)
 
-`WEBSITE_ID` in `telemetry.rs` is empty, so builds send nothing even with the
-setting on. To enable:
-
-1. Enable Umami on the VPS (7moons.dev repository, README, "Analytics").
-2. Add a website named "Oxitune app", domain `oxitune-app`.
-3. Put its id into `WEBSITE_ID`, build, and turn the setting on once.
-4. Check that the event shows up in Umami. Umami silently drops requests it
-   takes for bots, so a `200` answer alone is not proof.
+Events go to the Umami website "Oxitune app" (domain `oxitune-app`), whose id
+is `WEBSITE_ID` in `telemetry.rs`. Umami is set up as in the 7moons.dev
+repository README, "Analytics". After moving or recreating it, check that an
+event shows up: Umami silently drops requests it takes for bots, so a `200`
+answer alone is not proof.
 
 Adding a field means updating this file, the Settings text, the website FAQ and
 `test_the_payload_carries_exactly_what_is_documented`.

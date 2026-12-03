@@ -1,6 +1,6 @@
 //! Opt-in telemetry: one small event a day to the project's self-hosted Umami
-//! (docs/telemetry.md). Off by default, and nothing is sent while
-//! [`WEBSITE_ID`] is empty.
+//! (docs/telemetry.md). Off by default; nothing leaves unless the user turns
+//! it on.
 //!
 //! The report has no identifier of any kind: only what [`Report`] lists.
 
@@ -12,8 +12,9 @@ use serde::Serialize;
 
 /// Caddy publishes Umami's collect endpoint here (7moons.dev repository).
 pub const ENDPOINT: &str = "https://oxitune.7moons.dev/_u/api/send";
-/// The id of the "Oxitune app" website in Umami. Empty: nothing is sent.
-pub const WEBSITE_ID: &str = "";
+/// The id of the "Oxitune app" website in Umami. Not a secret: it only says
+/// where an event belongs. Empty: nothing is sent.
+pub const WEBSITE_ID: &str = "202ad547-3b7c-4b48-8847-76bf9bf41488";
 
 const DAY_FILE: &str = "telemetry_day";
 const FIRST_CHECK: Duration = Duration::from_secs(20);
@@ -166,6 +167,7 @@ mod tests {
 
     #[test]
     fn test_the_default_is_off() {
+        assert!(configured(), "the release has somewhere to send to");
         assert!(!crate::config::AppConfig::default().telemetry_enabled);
     }
 }
