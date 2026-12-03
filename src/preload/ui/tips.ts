@@ -8,6 +8,7 @@
 import { createEl } from '../../utils/dom';
 import { ensureKitStyles } from './kit';
 import { t } from './i18n';
+import { PLAYER_BAR } from '../playerBar';
 
 export const TIPS_SEEN_KEY = 'oxitune.tips.v1';
 const TIP_ID = 'oxitune-tip';
@@ -24,7 +25,7 @@ export interface TipStep {
 
 export const TIP_STEPS: TipStep[] = [
   { anchor: '#oxitune-menu-btn', title: () => t().tipMenuTitle, body: () => t().tipMenuBody },
-  { anchor: 'ytmusic-player-bar', title: () => t().tipPlayerTitle, body: () => t().tipPlayerBody },
+  { anchor: PLAYER_BAR, title: () => t().tipPlayerTitle, body: () => t().tipPlayerBody },
   { anchor: '#oxitune-menu-btn', title: () => t().tipShortcutsTitle, body: () => t().tipShortcutsBody }
 ];
 

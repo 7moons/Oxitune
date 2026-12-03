@@ -269,14 +269,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_invalid_language_never_reaches_the_network() {
-        let err = translate(&reqwest::Client::new(), &lines(&["x"]), "en&q=evil").await.unwrap_err();
+        let err = translate(&crate::crypto::tls::http(crate::crypto::tls::Policy::PqRequired).build().unwrap(), &lines(&["x"]), "en&q=evil").await.unwrap_err();
         assert_eq!(err, "Invalid language");
     }
 
     #[tokio::test]
     #[ignore = "network"]
     async fn test_live_translate_and_romanize() {
-        let http = reqwest::Client::builder().user_agent("Oxitune-tests").build().unwrap();
+        let http = crate::crypto::tls::http(crate::crypto::tls::Policy::PqRequired).user_agent("Oxitune-tests").build().unwrap();
         let translated = translate(&http, &lines(&["Hello world", "How are you"]), "pl").await.unwrap();
         assert!(translated.iter().all(Option::is_some), "{translated:?}");
         let romanized = romanize(&http, &lines(&["Привет мир", "Hello"])).await.unwrap();

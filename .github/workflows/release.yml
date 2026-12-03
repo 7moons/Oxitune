@@ -2,11 +2,12 @@ name: Release
 
 # Triggered by pushing a version tag, e.g.:
 #   git tag v1.0.1 && git push origin v1.0.1
-# Builds signed installers for Linux and Windows, publishes them to a (draft)
-# GitHub Release, and generates the `latest.json` manifest the in-app
-# updater polls (see src-tauri/tauri.conf.json -> plugins.updater.endpoints).
-# Or by hand (Actions → Release → Run workflow, version e.g. 0.3.0): that
-# release is published at once and then put on GitHub Pages for the updater.
+# or by hand (Actions -> Release -> Run workflow, version e.g. 0.3.0).
+# Builds signed installers for Linux and Windows into a **draft** GitHub
+# Release with the `latest.json` the in-app updater polls. It is never
+# published from here: the second (SLH-DSA) signature is made offline with
+# `scripts/pq-sign.sh release`, then the draft is published by hand
+# (docs/updates.md). Without both production public keys nothing is built.
 on:
   push:
     tags:
@@ -21,7 +22,17 @@ on:
 permissions: {}
 
 jobs:
+  gate:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: production post-quantum public keys are set
+        run: bash scripts/pq-sign.sh gate src-tauri/src/crypto/software.rs
+
   release:
+    needs: gate
     permissions:
       contents: write
       id-token: write
@@ -86,8 +97,8 @@ jobs:
           releaseName: 'Oxitune ${{ steps.meta.outputs.tag }}'
           releaseBody: ${{ steps.meta.outputs.body }}
           releaseCommitish: ${{ github.sha }}
-          # A tag push makes a draft to publish by hand; a manual run publishes.
-          releaseDraft: ${{ github.event_name != 'workflow_dispatch' }}
+          # Always a draft: the second signature is added offline before publishing.
+          releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
 
@@ -109,16 +120,3 @@ jobs:
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: ${{ steps.built.outputs.paths }}
-
-  # A release published by this workflow doesn't trigger other workflows
-  # (GitHub's rule for its own token), so put it on Pages from here.
-  pages:
-    needs: release
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    permissions:
-      actions: write
-    steps:
-      - env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main

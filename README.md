@@ -78,7 +78,7 @@ Download from the [latest release](https://github.com/7moons/Oxitune/releases/la
 | Windows, managed | `Oxitune_<version>_x64_en-US.msi` | for deployment tools |
 
 The AppImage and both Windows installers update themselves: Oxitune checks in the background,
-offers the new version and verifies it against the signing key built into the app before it runs.
+offers the new version and verifies both signatures with the keys built into the app before it runs.
 `.deb` and `.rpm` installs are updated by installing the new package. The Windows installers are
 not code-signed yet, so SmartScreen asks once on first run.
 
@@ -105,7 +105,8 @@ To build it yourself, see [Development](#development).
 | | Discord | Rich Presence with the current song and an optional "Listen along" button |
 | | Everyday | Tray menu, configurable global shortcuts, notifications, scroll-wheel volume |
 | | Behaviour | Sleep inhibition while playing, pause on screen lock, resume the last song, optional autostart, no "Continue watching?" pauses |
-| | Listening stats | Time listened, plays, top songs and artists and the last 30 days, kept on your computer only; export or delete anytime |
+| | Listening stats | Time listened, plays, top songs and artists and the last 30 days, kept on your computer only; export or delete anytime; their own window |
+| | Usage data | Off by default. If you turn it on: version, system, processor type and interface language, at most once a day ([details](docs/telemetry.md)) |
 | | Robustness | Single instance, an offline screen that retries by itself, crash reports in the logs folder |
 | | First launch | A short welcome that sets up the essentials and says what goes online, then tips in YouTube Music; again anytime from Settings → About |
 | **Lyrics** | Sources | Local `.lrc` and tags, lrc.red, LRCLIB, YouTube Music, Genius; Unison, Musixmatch and NetEase optional |
@@ -153,8 +154,8 @@ update that asks for more.
 
 | Source | How it is trusted |
 | --- | --- |
-| The official registry, [7moons/oxitune-plugins](https://github.com/7moons/oxitune-plugins) | Built in; its index must be signed with the registry key built into Oxitune |
-| Registries you add | Settings → Plugins → Registries, with that registry's own public key |
+| The official registry, [7moons/oxitune-plugins](https://github.com/7moons/oxitune-plugins) | Built in; its index needs both a minisign and an SLH-DSA signature from keys built into Oxitune |
+| Registries you add | Settings → Plugins → Registries, with that registry's own public keys, pinned; one without a post-quantum key stays blocked until you allow it |
 | A folder on disk | Developer mode only, with a warning |
 
 Every archive must match the checksum in its signed index, installs are atomic, network access is
@@ -197,15 +198,29 @@ when YouTube Music is your music player.
   `unsafe-eval`.
 - **Navigation is pinned.** The main window only goes to YouTube Music and Google sign-in; other
   links open in your browser.
-- **Listen Together.** A session code is `OXI-` plus 26 characters (130 random bits). HKDF-SHA256
+- **Listen Together.** A session code is `OXI-` plus 52 characters (260 random bits). HKDF-SHA-384
   derives the key and a public topic id from it; every message is encrypted with AES-256-GCM,
-  signed with the sender's Ed25519 install key and protected against replay. Brokers and the
+  signed with the sender's ML-DSA-87 install key and protected against replay (also across
+  restarts). There is no forward secrecy: a code that leaks later opens recorded traffic. Brokers and the
   network see an opaque topic id, sizes, timing and IP addresses, never the code, the songs or the
   people.
+  Versions with 26-character codes (0.4.x and older) can't join these sessions, or the other way
+  round: update every participant and start a new session.
+- **Post-quantum, and where not.** Room messages use AES-256-GCM, HKDF-SHA-384 and ML-DSA-87
+  signatures. MQTT brokers, update downloads and most services are reached with the
+  X25519MLKEM768 hybrid TLS key exchange only; a few third-party sites still need classical TLS.
+  Updates and the official plugin registry need both a minisign (Ed25519) and an SLH-DSA-SHA2-256s
+  signature. Oxitune is **not** quantum-resistant end to end: server certificates are classical,
+  the YouTube Music page uses the system webview's own TLS, the phone remote is plain HTTP on your
+  network, a registry you allow as classical-only is signed with minisign alone, build attestations
+  are classical, and the first update from 0.4.x is still checked with Ed25519 alone.
 - **Phone remote.** Off by default. It listens on this PC's LAN address only (or every network if
   you choose), pairs through a token in the QR code that becomes a strict cookie, checks `Host` and
-  `Origin`, limits failed attempts and offers nothing but playback control.
-- **Updates and builds.** Updates are signed with minisign. Releases are built by GitHub Actions
+  `Origin`, limits failed attempts and offers nothing but playback control. It is plain HTTP:
+  someone watching your network can copy the cookie and control playback until you regenerate
+  the token. The app says so before turning it on.
+- **Updates and builds.** Updates carry a minisign and an SLH-DSA
+  signature, both required ([`docs/updates.md`](docs/updates.md)). Releases are built by GitHub Actions
   with actions pinned to commit hashes and dependency checks (`cargo deny`, `bun audit`) on every
   push.
 
@@ -220,7 +235,8 @@ not in a public issue.
   gives on the web.
 - **Listen Together's code is the secret.** Anyone with it can read along and ask to join, so turn
   on join approval for codes shared widely. A removed member who kept the code can read until the
-  session ends; start a new one to cut them off. A first-time guest trusts the first host that
+  session ends; start a new one to cut them off. A code that leaks later also opens traffic recorded
+  from that session (no forward secrecy). A first-time guest trusts the first host that
   answers, after which the host's key is pinned.
 - **Lyrics** are as good as their providers. Translation and romanization go through Google
   Translate and are off by default.
@@ -263,6 +279,7 @@ src-tauri/src/
   nav_policy.rs          where the main window may go
   plugins/               manifests, registries, installs, storage, network
   sync_room.rs, p2p_sync.rs, sync_crypto.rs   Listen Together
+  crypto/                every algorithm and TLS choice
   remote_server.rs       phone remote (axum, WebSocket)
   lyrics/                providers, cache, offsets
   mpris.rs, thumbbar.rs, discord_rpc.rs, tray.rs, shortcuts.rs
@@ -285,7 +302,9 @@ docs/                    plugin API, update hosting
    `tauri.conf.json` in step; CI checks them against the tag.
 2. Commit, tag `v<version>` and push the tag. `.github/workflows/release.yml` builds the Linux and
    Windows installers, signs the updater files and opens a **draft** release.
-3. Publish the draft. `.github/workflows/pages.yml` copies its update files to GitHub Pages, where
+3. Add the post-quantum signature offline ([`docs/updates.md`](docs/updates.md#releasing)); the
+   release workflow builds nothing until both production public keys are set.
+4. Publish the draft. `.github/workflows/pages.yml` copies its update files to GitHub Pages, where
    installed copies find them ([`docs/updates.md`](docs/updates.md)).
 
 Secrets: `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. The public key (ID

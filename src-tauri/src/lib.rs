@@ -5,6 +5,7 @@ pub mod bridge;
 pub mod commands;
 pub mod config;
 pub mod connectivity;
+pub mod crypto;
 pub mod crash;
 pub mod discord_rpc;
 pub mod fullscreen;
@@ -29,6 +30,7 @@ pub mod stats;
 pub mod sync_crypto;
 pub mod sync_room;
 pub mod thumbbar;
+pub mod telemetry;
 pub mod tray;
 pub mod updater;
 pub mod windows;
@@ -63,22 +65,13 @@ pub struct AppState {
     pub lyrics: lyrics::LyricsState,
 }
 
-/// Installs the process-wide rustls crypto provider exactly once.
-///
-/// Pulling in `tauri-plugin-updater` (via `rustls-platform-verifier`) put both
-/// the `ring` and `aws_lc_rs` cargo features of `rustls` in play at once
-/// (Cargo unifies features across the whole dependency graph, and rumqttc's
-/// TLS stack and the updater's each want a different one) — with neither a
-/// clear majority, rustls refuses to auto-select a default provider the
-/// moment anything (room sync, p2p sync, the updater) opens a TLS
-/// connection, and panics instead. Call this before any such connection is
-/// made; `#[ctor]` below does that for `cargo test`, and `run()` does it for
-/// the real app.
+/// Installs the process-wide rustls crypto provider exactly once: aws-lc-rs,
+/// which offers the X25519MLKEM768 hybrid first. Oxitune's own connections
+/// carry an explicit policy (`crypto/tls.rs`); this covers the rest of the
+/// process, and without it rustls panics when more than one provider is
+/// compiled in.
 pub fn ensure_crypto_provider() {
-    static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
+    crypto::tls::install_default_provider();
 }
 
 #[cfg(test)]
@@ -159,9 +152,11 @@ pub fn run() {
         config_manager
             .config_path()
             .parent()
-            .map(|dir| sync_crypto::Identity::load_or_create(&dir.join("sync_identity")))
+            .map(|dir| sync_crypto::Identity::load_or_create(&dir.join(sync_crypto::IDENTITY_FILE)))
             .unwrap_or_else(sync_crypto::Identity::generate),
     );
+
+    let sync_replay_file = config_manager.config_path().parent().map(|dir| dir.join("sync_replay.json"));
 
     crash::install_panic_hook(logs_dir.clone(), env!("CARGO_PKG_VERSION").to_string());
 
@@ -176,7 +171,11 @@ pub fn run() {
         mpris: Mutex::new(None),
         current_track: Mutex::new(None),
         invites: join_link::InviteState::default(),
-        sync_room: Arc::new(SyncRoomManager::new().with_identity(sync_identity)),
+        sync_room: Arc::new(match sync_replay_file {
+            Some(path) => SyncRoomManager::new().with_replay_file(path),
+            None => SyncRoomManager::new(),
+        }
+        .with_identity(sync_identity)),
         power_manager: PowerManager::new(),
         remote_status: Arc::new(remote_server::RemoteServerStatus::new(
             initial_config.remote_enabled,
@@ -200,6 +199,7 @@ pub fn run() {
     let initial_shortcuts = initial_config.shortcuts.clone();
     let initial_autostart = initial_config.autostart;
     let onboarding_done = initial_config.onboarding_done;
+    let last_seen_version = initial_config.last_seen_version.clone();
     let autostart_launch = std::env::args().any(|a| a == AUTOSTART_ARG);
 
     tauri::Builder::default()
@@ -242,7 +242,7 @@ pub fn run() {
                 .with_state_flags(
                     tauri_plugin_window_state::StateFlags::all() - tauri_plugin_window_state::StateFlags::VISIBLE,
                 )
-                .with_denylist(&["settings", "local", "sync"])
+                .with_denylist(&["settings", "local", "sync", "stats", "whatsnew"])
                 .build(),
         )
         // Login item (Settings > System, off by default); such launches
@@ -427,6 +427,21 @@ pub fn run() {
                 tray::show_main_window(&handle);
             }
 
+            // After an update: what changed, once.
+            let version = handle.package_info().version.to_string();
+            if windows::whats_new_due(onboarding_done, &last_seen_version, &version, autostart_launch)
+                && windows::ensure(&handle, windows::WHATS_NEW, None).is_some()
+            {
+                windows::show(&handle, windows::WHATS_NEW);
+                let mut config = app_state_for_setup.config_manager.load();
+                config.last_seen_version = version.clone();
+                if let Err(e) = app_state_for_setup.config_manager.save(&config) {
+                    log::warn!("couldn't remember that What's new was shown: {e}");
+                }
+            }
+
+            telemetry::start(version, app_state_for_setup.clone());
+
             // Silent background update check, delayed so it never competes with
             // startup work for network/CPU. Surfaces a system notification when a
             // newer signed release is published; the user installs it from
@@ -525,6 +540,9 @@ pub fn run() {
             commands::open_logs_folder,
             commands::export_settings,
             commands::get_listening_stats,
+            commands::get_telemetry_preview,
+            commands::open_stats_window,
+            commands::open_whats_new_window,
             commands::clear_listening_stats,
             commands::export_listening_stats,
             commands::import_settings,

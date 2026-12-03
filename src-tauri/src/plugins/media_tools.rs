@@ -340,7 +340,8 @@ fn client() -> Result<reqwest::Client, String> {
             attempt.stop()
         }
     });
-    reqwest::Client::builder()
+    // github.com has no post-quantum TLS yet.
+    crate::crypto::tls::http(crate::crypto::tls::Policy::ClassicalException)
         .redirect(policy)
         .connect_timeout(std::time::Duration::from_secs(20))
         .timeout(std::time::Duration::from_secs(30 * 60))
@@ -352,7 +353,7 @@ fn client() -> Result<reqwest::Client, String> {
 /// The tag `/releases/latest` points at, so the checksum file and the
 /// binary come from the same release.
 async fn latest_ytdlp_tag() -> Result<String, String> {
-    let no_redirect = reqwest::Client::builder()
+    let no_redirect = crate::crypto::tls::http(crate::crypto::tls::Policy::ClassicalException)
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_secs(20))
         .timeout(std::time::Duration::from_secs(60))
@@ -398,7 +399,7 @@ async fn download(
         return Err("plugins.error.toolsTooBig".into());
     }
     let mut file = std::fs::File::create(target).map_err(|e| e.to_string())?;
-    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut hasher = crate::crypto::hash::Sha256::start();
     let mut done: u64 = 0;
     let mut last_shown = -1.0;
     while let Some(chunk) = res.chunk().await.map_err(|_| "plugins.error.toolsNetwork".to_string())? {
@@ -417,16 +418,12 @@ async fn download(
         }
     }
     file.sync_all().map_err(|e| e.to_string())?;
-    if !hex_eq(hasher.finish().as_ref(), sha256) {
+    if !hasher.finish_hex().eq_ignore_ascii_case(sha256) {
         return Err("plugins.error.toolsChecksum".into());
     }
     Ok(())
 }
 
-fn hex_eq(digest: &[u8], hex: &str) -> bool {
-    let ours: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    ours.eq_ignore_ascii_case(hex)
-}
 
 /// Copies `bin/ffmpeg` and `bin/ffprobe` out of the archive into `out`
 /// under fixed names. Everything else in the archive is ignored.
@@ -701,9 +698,9 @@ mod tests {
     #[test]
     fn test_download_checks_size_and_checksum() {
         let body = b"pretend this is yt-dlp".to_vec();
-        let good: String = ring::digest::digest(&ring::digest::SHA256, &body).as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        let good: String = crate::crypto::hash::sha256_hex(&body);
         let url = serve(body);
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let client = crate::crypto::tls::http(crate::crypto::tls::Policy::ClassicalException).no_proxy().build().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("f");
         let rt = tokio::runtime::Runtime::new().unwrap();

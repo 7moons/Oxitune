@@ -22,6 +22,15 @@ pub struct WindowSpec {
 
 /// The first-launch welcome window (`welcome.html`).
 pub const WELCOME: &str = "welcome";
+/// Shown once after an update (`whatsnew.html`).
+pub const WHATS_NEW: &str = "whatsnew";
+
+/// Whether this launch should show "What's new": an existing install, now on
+/// another version, started by the user. A fresh install sees the welcome
+/// window instead; a start at login stays quiet until the next manual one.
+pub fn whats_new_due(onboarding_done: bool, last_seen: &str, current: &str, autostart: bool) -> bool {
+    onboarding_done && !autostart && last_seen != current
+}
 
 pub const COMPANIONS: &[WindowSpec] = &[
     WindowSpec {
@@ -59,6 +68,24 @@ pub const COMPANIONS: &[WindowSpec] = &[
         min_size: (480.0, 380.0),
         always_on_top: false,
         destroy_on_close: false,
+    },
+    WindowSpec {
+        label: "stats",
+        title: "Oxitune Listening Stats",
+        page: "stats.html",
+        size: (640.0, 680.0),
+        min_size: (480.0, 420.0),
+        always_on_top: false,
+        destroy_on_close: true,
+    },
+    WindowSpec {
+        label: WHATS_NEW,
+        title: "What's new in Oxitune",
+        page: "whatsnew.html",
+        size: (560.0, 620.0),
+        min_size: (440.0, 420.0),
+        always_on_top: false,
+        destroy_on_close: true,
     },
     WindowSpec {
         label: WELCOME,
@@ -170,6 +197,24 @@ pub fn close(win: &WebviewWindow) {
 mod tests {
     use super::*;
 
+    /// On Windows a webview built inside a synchronous command deadlocks the
+    /// main thread (WebView2 reentrancy), so commands that can open a window
+    /// must be async.
+    #[test]
+    fn test_commands_that_open_windows_are_async() {
+        // Line by line: a Windows checkout may have CRLF.
+        let source: String = include_str!("commands.rs").lines().flat_map(|l| [l, "\n"]).collect();
+        let mut checked = 0;
+        for command in source.split("#[tauri::command]\n").skip(1) {
+            let body = command.split("\n}\n").next().unwrap_or_default();
+            if body.contains("windows::show") || body.contains("windows::toggle") {
+                checked += 1;
+                assert!(body.starts_with("pub async fn"), "{}", body.lines().next().unwrap_or_default());
+            }
+        }
+        assert!(checked >= 4, "found only {checked}");
+    }
+
     #[test]
     fn test_every_companion_has_a_capability_and_a_page() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -180,6 +225,15 @@ mod tests {
                 .unwrap();
             assert!(caps.contains(&format!("\"{}\"", s.label)), "{} capability", s.label);
         }
+    }
+
+    #[test]
+    fn test_whats_new_shows_once_after_an_update_only() {
+        assert!(whats_new_due(true, "", "0.5.0", false), "upgraded from a version that didn't record it");
+        assert!(whats_new_due(true, "0.5.0", "0.5.1", false));
+        assert!(!whats_new_due(true, "0.5.0", "0.5.0", false), "already shown");
+        assert!(!whats_new_due(false, "", "0.5.0", false), "fresh install");
+        assert!(!whats_new_due(true, "0.5.0", "0.5.1", true), "start at login");
     }
 
     // Regression: a minimized Settings was closed by its menu entry instead
@@ -196,6 +250,8 @@ mod tests {
     fn test_rarely_used_windows_are_destroyed_on_close() {
         assert!(spec("settings").unwrap().destroy_on_close);
         assert!(spec("local").unwrap().destroy_on_close);
+        assert!(spec("stats").unwrap().destroy_on_close);
+        assert!(spec(WHATS_NEW).unwrap().destroy_on_close);
         assert!(!spec("miniplayer").unwrap().destroy_on_close);
         assert!(!spec("sync").unwrap().destroy_on_close, "keeps room prompts while hidden");
         assert!(spec(WELCOME).unwrap().destroy_on_close, "shown once");

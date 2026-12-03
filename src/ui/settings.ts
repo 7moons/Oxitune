@@ -10,7 +10,7 @@ import { initWindowChrome, onBeforeClose } from './window';
 import { initPluginsSection } from './plugins';
 import { normalizeProviders, ProviderSetting, renderProviderList } from './lyricsProviders';
 import { openLyricsCacheBrowser } from './lyricsCache';
-import { initStatsSection } from './stats';
+import { askToEnableRemote, guardRemoteToggle } from './remoteWarning';
 import { DeviceProfiles, OutputDevice, hasDeviceProfile, withDeviceProfile } from './eqDevices';
 
 interface AppConfig {
@@ -50,6 +50,7 @@ interface AppConfig {
   pause_on_lock: boolean;
   keep_playing_when_idle: boolean;
   stats_enabled: boolean;
+  telemetry_enabled: boolean;
   resume_on_launch: boolean;
   resume_autoplay: boolean;
   equalizer_custom_presets?: CustomEqPreset[];
@@ -90,6 +91,7 @@ const TOGGLES: [keyof AppConfig & string, boolean][] = [
   ['pause_on_lock', true],
   ['keep_playing_when_idle', true],
   ['stats_enabled', true],
+  ['telemetry_enabled', false],
   ['resume_on_launch', true],
   ['resume_autoplay', false]
 ];
@@ -831,6 +833,8 @@ document.addEventListener('DOMContentLoaded', () => {
   const content = $('settings-content');
   content?.addEventListener('change', scheduleSave);
   content?.addEventListener('input', scheduleSave);
+  const remote = $<HTMLInputElement>('remote_enabled');
+  if (remote) guardRemoteToggle(remote, askToEnableRemote, scheduleSave);
 
   const presetSelect = $<HTMLSelectElement>('eq_preset');
   presetSelect?.addEventListener('change', () => {
@@ -910,7 +914,8 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  initStatsSection(errorMessage);
+  initOtherWindows();
+  void showTelemetryPreview();
   // The overlap is useless without yt-dlp: say so when it is switched on,
   // and offer to install it (that click is the consent to download it).
   $<HTMLInputElement>('crossfade_overlap')?.addEventListener('change', async (e) => {
@@ -1030,3 +1035,35 @@ document.addEventListener('DOMContentLoaded', () => {
     emitLiveEvent('set-custom-css', (e.target as HTMLTextAreaElement).value);
   });
 });
+
+/** The buttons that open a window of their own. */
+function initOtherWindows(): void {
+  for (const [id, command] of [
+    ['stats-open-btn', 'open_stats_window'],
+    ['whats-new-btn', 'open_whats_new_window']
+  ]) {
+    $(id)?.addEventListener('click', () => {
+      window.__TAURI__?.core.invoke(command).catch((e: unknown) => {
+        console.error(`[Oxitune] ${command} failed:`, e);
+        showToast(tr('common.unknownError'));
+      });
+    });
+  }
+}
+
+/** What telemetry would send, shown before anyone turns it on. */
+async function showTelemetryPreview(): Promise<void> {
+  if (!window.__TAURI__?.core) return;
+  try {
+    const preview = (await window.__TAURI__.core.invoke('get_telemetry_preview')) as {
+      configured: boolean;
+      endpoint: string;
+      payload: unknown;
+    };
+    const box = $('telemetry-preview');
+    if (box) box.textContent = `POST ${preview.endpoint}\n${JSON.stringify(preview.payload, null, 2)}`;
+    $('telemetry-unconfigured')?.classList.toggle('is-hidden', preview.configured);
+  } catch (e) {
+    console.error('[Oxitune] get_telemetry_preview failed:', e);
+  }
+}

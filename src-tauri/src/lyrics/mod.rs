@@ -392,7 +392,7 @@ pub struct LyricsState {
 impl LyricsState {
     /// `data_dir` is `~/.oxitune`.
     pub fn new(data_dir: PathBuf) -> Self {
-        let http = reqwest::Client::builder()
+        let http = crate::crypto::tls::http(crate::crypto::tls::Policy::PqRequired)
             .user_agent(concat!("Oxitune/", env!("CARGO_PKG_VERSION"), " (https://github.com/7moons/Oxitune)"))
             .timeout(Duration::from_secs(10))
             .build()

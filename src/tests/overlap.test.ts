@@ -579,11 +579,14 @@ describe('CrossfadeController hold (the main player waits for the hand-over)', (
 });
 
 describe('inSyncRoom', () => {
-  afterEach(() => {
+  // Module state: other test files leave a room behind.
+  const reset = () => {
     setSyncGuest(false);
     setInSyncRoom(false);
     setRoomNextOverride(null);
-  });
+  };
+  beforeEach(reset);
+  afterEach(reset);
 
   // Regression: the sync-room plugin installs its "next" override when it
   // loads, room or no room. Reading that as "in a room" switched the

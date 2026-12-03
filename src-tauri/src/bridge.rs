@@ -274,6 +274,10 @@ bridge_commands! {
         commands::toggle_local_library_window(h.clone())?;
         Ok(Value::Null)
     }
+    "toggle_stats_window" => |h, state, args| {
+        commands::toggle_stats_window(h.clone())?;
+        Ok(Value::Null)
+    }
     "toggle_sync_window" => |h, state, args| {
         commands::toggle_sync_window(h.clone())?;
         Ok(Value::Null)
@@ -612,6 +616,7 @@ mod tests {
             "toggle_mini_player",
             "toggle_settings_window",
             "toggle_sync_window",
+            "toggle_stats_window",
             "update_track_info",
             "get_sync_room_state",
             "vote_sync_skip",

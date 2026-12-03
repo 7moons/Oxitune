@@ -382,6 +382,19 @@
 
           <div class="setting-row">
             <div class="setting-text">
+              <span class="setting-title" data-i18n="settings.telemetry.title">Send anonymous usage data</span>
+              <span class="setting-desc" data-i18n="settings.telemetry.desc">Once a day: Oxitune version, system, processor type and interface language. No identifier, nothing about what you play.</span>
+              <span class="setting-desc is-hidden" id="telemetry-unconfigured" data-i18n="settings.telemetry.unconfigured">This build has no address to send to yet, so nothing leaves your computer.</span>
+              <details>
+                <summary class="setting-desc" data-i18n="settings.telemetry.preview">Show exactly what is sent</summary>
+                <pre class="setting-desc mono telemetry-preview" id="telemetry-preview"></pre>
+              </details>
+            </div>
+            <label class="toggle"><input type="checkbox" id="telemetry_enabled" /><span class="toggle-track"></span></label>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-text">
               <span class="setting-title" data-i18n="settings.backup.title">Settings backup</span>
               <span class="setting-desc" data-i18n="settings.backup.desc">All settings, your equalizer presets and shortcuts in one file</span>
             </div>
@@ -423,37 +436,12 @@
             <label class="toggle"><input type="checkbox" id="stats_enabled" /><span class="toggle-track"></span></label>
           </div>
 
-          <p id="stats-empty" class="setting-desc stats-empty" data-i18n="settings.stats.empty">Nothing counted yet. Play something and come back.</p>
-
-          <div id="stats-body" class="is-hidden">
-            <div class="stats-totals">
-              <div class="stats-total"><span id="stats-total-time" class="stats-total-value">—</span><span class="stats-total-label" data-i18n="settings.stats.time">listened</span></div>
-              <div class="stats-total"><span id="stats-total-plays" class="stats-total-value">—</span><span class="stats-total-label" data-i18n="settings.stats.plays">plays</span></div>
-              <div class="stats-total"><span id="stats-total-songs" class="stats-total-value">—</span><span class="stats-total-label" data-i18n="settings.stats.songs">songs</span></div>
-              <div class="stats-total"><span id="stats-total-artists" class="stats-total-value">—</span><span class="stats-total-label" data-i18n="settings.stats.artists">artists</span></div>
-            </div>
-            <p id="stats-since" class="setting-desc"></p>
-
-            <h3 class="stats-heading" data-i18n="settings.stats.last30">Last 30 days</h3>
-            <div id="stats-days" class="stats-days"></div>
-
-            <h3 class="stats-heading" data-i18n="settings.stats.topTracks">Most listened songs</h3>
-            <ol id="stats-top-tracks" class="stats-list"></ol>
-
-            <h3 class="stats-heading" data-i18n="settings.stats.topArtists">Most listened artists</h3>
-            <ol id="stats-top-artists" class="stats-list"></ol>
-          </div>
-
           <div class="setting-row">
             <div class="setting-text">
-              <span class="setting-title" data-i18n="settings.stats.data.title">Your data</span>
-              <span class="setting-desc" data-i18n="settings.stats.data.desc">Export everything as a JSON file, or delete it</span>
+              <span class="setting-title" data-i18n="settings.stats.open.title">Your statistics</span>
+              <span class="setting-desc" data-i18n="settings.stats.open.desc">Totals, the last 30 days and what you play most, in their own window</span>
             </div>
-            <div class="form-actions">
-              <button id="stats-refresh-btn" class="btn btn-tonal" data-i18n="settings.stats.refresh">Refresh</button>
-              <button id="stats-export-btn" class="btn btn-tonal" data-i18n="settings.stats.export">Export</button>
-              <button id="stats-clear-btn" class="btn btn-tonal btn-danger" data-i18n="settings.stats.clear">Delete</button>
-            </div>
+            <button id="stats-open-btn" class="btn btn-tonal" data-i18n="settings.stats.open.action">Open</button>
           </div>
         </section>
 
@@ -557,8 +545,8 @@
               <input type="url" id="registry-url" class="input" placeholder="https://example.com/oxitune-plugins/index.json" spellcheck="false" />
             </label>
             <label class="field">
-              <span class="setting-title" data-i18n="plugins.registry.key">Public key (minisign)</span>
-              <input type="text" id="registry-key" class="input mono" placeholder="RW…" spellcheck="false" />
+              <span class="setting-title" data-i18n="plugins.registry.key">Public keys (minisign and SLH-DSA)</span>
+              <input type="text" id="registry-key" class="input mono" placeholder="RW… slh-dsa-sha2-256s:…" spellcheck="false" />
             </label>
             <button id="registry-add-btn" class="btn btn-tonal" data-i18n="plugins.registry.add">Add registry</button>
           </div>
@@ -609,6 +597,14 @@
               <span class="setting-desc" id="update-available-desc"></span>
             </div>
             <button id="install-update-btn" class="btn btn-filled" data-i18n="settings.update.install">Update and restart</button>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-text">
+              <span class="setting-title" data-i18n="whatsNew.title">What’s new</span>
+              <span class="setting-desc" data-i18n="settings.whatsNew.desc">What changed in this version</span>
+            </div>
+            <button id="whats-new-btn" class="btn btn-tonal" data-i18n="settings.stats.open.action">Open</button>
           </div>
 
           <div class="setting-row">

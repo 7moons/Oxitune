@@ -1,9 +1,10 @@
-import { openDialog, showToast } from '../preload/ui/kit';
+import { openDialog, showToast, type DialogHandle } from '../preload/ui/kit';
 import { t } from '../preload/ui/i18n';
 import { canControl, canKick, MemberRole, roleOf, SYNC_REACTIONS, votesNeeded } from '../preload/syncRoles';
 import { DRAG_ICON, enableReorder, restoreReorderFocus } from '../preload/ui/reorder';
 import { initAmbientBackdrop } from './ambient';
-import { getInitials } from './format';
+import { getInitials, isOldRoomCode } from './format';
+import { handOverError } from './handOver';
 import { COMPANION_LOCALES, I18nKey, tr } from './i18n';
 import { BrokerProbe, describeProbes } from './syncProbe';
 import { initWindowChrome } from './window';
@@ -201,8 +202,27 @@ function memberRow(m: RoomMember, room: RoomState, myRole: MemberRole): HTMLElem
   return item;
 }
 
+/** A confirmation about one member stays true to the room while it is open:
+ * once they are gone, or we no longer host, it says so and can't be confirmed. */
+let memberDialog: { memberId: string; handle: DialogHandle } | null = null;
+
+function checkMemberDialog(room: RoomState | null) {
+  if (!memberDialog) return;
+  const { memberId, handle } = memberDialog;
+  const confirm = handle.body.parentElement?.querySelector<HTMLButtonElement>('.oxitune-button--filled');
+  if (!confirm?.isConnected) {
+    memberDialog = null;
+    return;
+  }
+  const error = handOverError(room, memberId);
+  if (!error) return;
+  confirm.disabled = true;
+  handle.body.setAttribute('role', 'alert');
+  handle.body.textContent = tr(error);
+}
+
 function confirmTransfer(member: RoomMember) {
-  openDialog({
+  const handle = openDialog({
     id: 'oxitune-transfer-dialog',
     title: tr('sync.transfer.confirmTitle', { name: member.nickname }),
     body: [document.createTextNode(tr('sync.transfer.confirmBody'))],
@@ -218,6 +238,7 @@ function confirmTransfer(member: RoomMember) {
       }
     ]
   });
+  memberDialog = { memberId: member.id, handle };
 }
 
 function pendingRow(p: PendingMember): HTMLElement {
@@ -344,6 +365,7 @@ function rememberName(name: string) {
 }
 
 function renderRoomView(room: RoomState | null) {
+  checkMemberDialog(room);
   show($('setup-view'), !room);
   show($('active-room-view'), !!room);
   if (!room) return;
@@ -638,7 +660,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!code || activeRoom || !joinCode) return;
     selectTab(false);
     joinCode.value = code;
-    setStatusHint('guest-status-hint', tr('sync.joinLink'));
+    setStatusHint('guest-status-hint', tr(isOldRoomCode(code) ? 'sync.error.oldCode' : 'sync.joinLink'));
     guestNick?.focus();
   };
   window.__TAURI__?.event.listen<string>('sync-join-link', (e) => useJoinLink(e.payload));

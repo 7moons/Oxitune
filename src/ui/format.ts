@@ -77,3 +77,9 @@ export function estimatePosition(
   const pos = track.current_time_secs + elapsed;
   return track.duration_secs > 0 ? Math.min(pos, track.duration_secs) : pos;
 }
+
+/** A canonical room code from before protocol 4 (`OXI-` and 26 characters).
+ * It can't be joined; this is only to say why. */
+export function isOldRoomCode(code: string): boolean {
+  return code.length === 'OXI-'.length + 26;
+}

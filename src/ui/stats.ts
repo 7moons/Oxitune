@@ -1,6 +1,6 @@
 /**
- * The "Listening stats" section of Settings: what the backend counted
- * (stats.rs), which never leaves this computer.
+ * The Listening stats window: what the backend counted (stats.rs), which
+ * never leaves this computer.
  */
 import { showToast } from '../preload/ui/kit';
 import { tr } from './i18n';
@@ -118,7 +118,7 @@ export function renderStats(root: HTMLElement, summary: StatsSummary): void {
 }
 
 export function initStatsSection(errorMessage: (e: unknown) => string): void {
-  const root = document.getElementById('sec-stats');
+  const root = document.getElementById('stats-root');
   const invoke = window.__TAURI__?.core.invoke;
   if (!root || !invoke) return;
 
@@ -130,7 +130,8 @@ export function initStatsSection(errorMessage: (e: unknown) => string): void {
     }
   };
 
-  document.querySelector('.settings-nav-item[data-section="sec-stats"]')?.addEventListener('click', () => void refresh());
+  // Counting goes on while the window is open.
+  window.addEventListener('focus', () => void refresh());
   document.getElementById('stats-refresh-btn')?.addEventListener('click', () => void refresh());
   document.getElementById('stats-export-btn')?.addEventListener('click', async () => {
     try {

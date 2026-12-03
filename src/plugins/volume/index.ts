@@ -1,6 +1,7 @@
 import { OxitunePlugin, PluginContext, PluginManifest } from '../types';
 import manifest from './manifest.json';
 import { getPlayerVolumePercent, isPlayerMuted, keepQuietVolumesAudible, setPlayerVolumePercent } from '../../preload/playerVolume';
+import { PLAYER_BAR } from '../../preload/playerBar';
 import { isResumeMuting } from '../../preload/resume';
 import { ensureKitStyles } from '../../preload/ui/kit';
 import { t } from '../../preload/ui/i18n';
@@ -166,7 +167,7 @@ export const VolumePlugin: OxitunePlugin = {
 
     const handleNativeVolumeInput = (event: Event) => {
       const target = event.target;
-      if (target instanceof Element && target.closest('ytmusic-player-bar')) {
+      if (target instanceof Element && target.closest(PLAYER_BAR)) {
         window.requestAnimationFrame(syncIndicator);
       }
     };
@@ -177,8 +178,10 @@ export const VolumePlugin: OxitunePlugin = {
       const blocker = target instanceof Element
         ? target.closest('ytmusic-menu-popup-renderer, tp-yt-paper-dialog, [role="menu"], [role="dialog"], input, textarea, select')
         : null;
+      // The new bar's sliders are range inputs; the wheel over them is still ours.
+      const onPlayerBar = target instanceof Element && !!target.closest(PLAYER_BAR);
       // The fullscreen player itself gets role="dialog"; only real popups should block the wheel.
-      if (blocker && blocker.tagName !== 'YTMUSIC-PLAYER') return;
+      if (blocker && blocker.tagName !== 'YTMUSIC-PLAYER' && !(blocker.tagName === 'INPUT' && onPlayerBar)) return;
 
       const containsPointer = (element: Element | null) => {
         if (!element) return false;
@@ -186,7 +189,9 @@ export const VolumePlugin: OxitunePlugin = {
         return e.clientX >= rect.left && e.clientX < rect.right && e.clientY >= rect.top && e.clientY < rect.bottom;
       };
 
-      const overPlayerBar = containsPointer(document.querySelector('ytmusic-player-bar')) ||
+      // The new bar's volume popup opens above the bar's own box.
+      const overPlayerBar = onPlayerBar ||
+        containsPointer(document.querySelector(PLAYER_BAR)) ||
         containsPointer(document.querySelector('#player-bar-background'));
       const overMainPanel = ctx.config.wheel_volume_on_player_page === true &&
         (isPlayerFullscreen() || containsPointer(document.querySelector('ytmusic-player-page #main-panel')));

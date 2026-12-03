@@ -1,0 +1,38 @@
+<!-- Trimmed from music.youtube.com in WebView2, not signed in, 2026-12-03. -->
+<ytmusic-app>
+  <ytmusic-player-bar slot="player-bar" role="toolbar" repeat-mode="NONE">
+    <div id="left-controls" class="left-controls">
+      <div class="left-controls-buttons">
+        <yt-icon-button class="previous-button"><button id="button"><yt-icon></yt-icon></button></yt-icon-button>
+        <yt-icon-button id="play-pause-button" class="play-pause-button"><button id="button"><yt-icon></yt-icon></button></yt-icon-button>
+        <yt-icon-button class="next-button"><button id="button"><yt-icon></yt-icon></button></yt-icon-button>
+      </div>
+      <span class="time-info">0:12 / 3:34</span>
+    </div>
+    <div class="middle-controls">
+      <div class="thumbnail-image-wrapper"><img class="image" src="https://i.ytimg.com/vi/dQw4w9WgXcQ/bar.jpg"></div>
+      <div class="content-info-wrapper">
+        <yt-formatted-string class="title">Never Gonna Give You Up</yt-formatted-string>
+        <span class="byline-wrapper"><div class="subtitle"><span class="subtitle">
+          <yt-formatted-string class="byline">Rick Astley • Whenever You Need Somebody • 1987</yt-formatted-string>
+        </span></div></span>
+      </div>
+      <div class="middle-controls-buttons">
+        <ytmusic-like-button-renderer id="like-button-renderer" like-status="INDIFFERENT">
+          <yt-button-shape id="button-shape-like" class="like"><button></button></yt-button-shape>
+          <yt-button-shape id="button-shape-dislike" class="dislike"><button></button></yt-button-shape>
+        </ytmusic-like-button-renderer>
+      </div>
+    </div>
+    <div id="right-controls" class="right-controls">
+      <tp-yt-paper-slider id="volume-slider" class="volume-slider" min="0" max="100"></tp-yt-paper-slider>
+      <div class="right-controls-buttons">
+        <yt-icon-button class="volume"><button id="button"><yt-icon></yt-icon></button></yt-icon-button>
+        <yt-icon-button class="repeat"><button id="button"><yt-icon></yt-icon></button></yt-icon-button>
+        <yt-icon-button class="shuffle"><button id="button"><yt-icon></yt-icon></button></yt-icon-button>
+      </div>
+    </div>
+    <tp-yt-paper-slider id="progress-bar" role="progressbar" aria-valuemax="214"></tp-yt-paper-slider>
+  </ytmusic-player-bar>
+  <ytmusic-player-queue id="queue"></ytmusic-player-queue>
+</ytmusic-app>

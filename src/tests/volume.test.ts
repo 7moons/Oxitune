@@ -3,6 +3,7 @@ import { VolumePlugin } from '../plugins/volume';
 import { PluginContext } from '../plugins/types';
 import { scopedContext } from '../plugins/registry';
 import { KIT_CSS } from '../preload/ui/kit';
+import { PLAYER_BAR, VOLUME_SLIDER } from '../preload/playerBar';
 
 const globals = ['window', 'document', 'Element', 'getComputedStyle'] as const;
 const originals = globals.map((name) => Object.getOwnPropertyDescriptor(globalThis, name));
@@ -130,7 +131,7 @@ function createPage() {
         if (selector === 'ytmusic-player-page #song-image') return artwork;
         if (selector === 'ytmusic-player-page video') return video;
         if (selector === 'ytmusic-player-page #player') return frame;
-        if (selector === 'ytmusic-player-bar #volume-slider') return slider;
+        if (selector === VOLUME_SLIDER) return slider;
         if (selector === '#expand-volume-slider') return expandedSlider;
         if (selector === 'ytmusic-player-page[video-mode], ytmusic-player-page ytmusic-player[video-mode]') {
           return mode === 'video' ? panel : null;
@@ -380,5 +381,16 @@ test('fullscreen player marked role=dialog still takes the wheel, real popups do
   expect(page.sliderValue).toBe(55);
 
   expect(page.wheelUp(600, 400, page.targetInside('TP-YT-PAPER-DIALOG'))).toBe(false);
+  expect(page.sliderValue).toBe(55);
+});
+
+// The new bar's volume popup sits above the bar, outside its box, and its
+// slider is a range input, which elsewhere keeps the wheel to itself.
+test('the wheel over the new bar’s volume slider changes the volume', () => {
+  const page = createPage();
+  const slider = page.targetInside('INPUT');
+  const input = slider.closest();
+  slider.closest = ((selector: string) => (selector === PLAYER_BAR || selector.includes('input') ? input : null)) as unknown as typeof slider.closest;
+  expect(page.wheelUp(1210, 660, slider)).toBe(true);
   expect(page.sliderValue).toBe(55);
 });

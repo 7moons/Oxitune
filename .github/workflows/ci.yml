@@ -68,6 +68,17 @@ jobs:
 
   # Known vulnerabilities, licenses and crate sources (src-tauri/deny.toml),
   # and the JS lockfile.
+  release-signing:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # OpenSSL 3.5+ has SLH-DSA; the runner's doesn't.
+      - name: signing and verification script
+        run: |
+          docker run --rm -v "$PWD/scripts:/s:ro" \
+            alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f \
+            sh -euc "apk add -q bash coreutils jq minisign openssl expect; bash /s/pq-sign.test.sh"
+
   supply-chain:
     runs-on: ubuntu-22.04
     steps:

@@ -13,7 +13,7 @@ describe('Visuals & Themes Suite', () => {
   });
 
   test('the Ambient theme makes nav bar, player bar and sidebar translucent glass, not opaque boxes', () => {
-    expect(AMBIENT_THEME_CSS).toMatch(/ytmusic-nav-bar,\s*ytmusic-player-bar\s*{[^}]*backdrop-filter:\s*blur/);
+    expect(AMBIENT_THEME_CSS).toMatch(/ytmusic-nav-bar,\s*ytmusic-player-bar,\s*ytmusic-miniplayer\s*{[^}]*backdrop-filter:\s*blur/);
     expect(AMBIENT_THEME_CSS).toMatch(/ytmusic-guide-renderer\s*{[^}]*color-mix\([^}]*transparent/);
     expect(AMBIENT_THEME_CSS).toMatch(/ytmusic-player-page\s*{[^}]*color-mix\([^}]*transparent/);
   });

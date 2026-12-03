@@ -19,13 +19,15 @@
 //! everyone else reconnects to it; if the host vanishes, the successor takes
 //! over once the old host can't be reached.
 
+mod clock;
 mod features;
 pub(crate) use features::votes_needed;
 
 pub use features::{parse_video_id, REACTIONS};
+pub use clock::ClockEcho;
 pub(crate) use features::pick_successor;
 
-use crate::sync_crypto::{Identity, Opened, RoomCipher};
+use crate::sync_crypto::{Identity, Opened, ReplayGuard, ReplayStore, RoomCipher};
 pub use crate::sync_crypto::{generate_room_code, parse_room_code};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -44,12 +46,18 @@ use tokio::time::Instant;
 const DISCOVERY_UDP_PORT: u16 = 47863;
 const DISCOVERY_TIMEOUT: Duration = Duration::from_millis(2500);
 const BEACON_INTERVAL: Duration = Duration::from_secs(2);
-/// Biggest beacon datagram a guest reads. A signed, sealed beacon is ~550
-/// bytes (its length varies with the sender's counters); anything larger is
-/// not ours.
-const MAX_BEACON_BYTES: usize = 1400;
+/// Biggest beacon datagram a guest reads. Ours are under 200 bytes, so they
+/// never need IP fragmentation; anything larger is not ours.
+const MAX_BEACON_BYTES: usize = 512;
+/// Messages queued for one connection before further ones are dropped.
+pub(crate) const PEER_QUEUE: usize = 64;
+/// Longest member id accepted in a `Join`.
+const MAX_USER_ID_LEN: usize = 64;
+/// LAN hosts tried before giving up (anyone with the code can send beacons).
+const MAX_LAN_CANDIDATES: usize = 3;
 pub const MAX_MEMBERS: usize = 16;
 const JOIN_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long a guest waits for the host to let it in (join approval).
 pub(crate) const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 /// First retry comes after this, giving a successor time to start hosting.
@@ -58,12 +66,17 @@ const RECONNECT_RETRY: Duration = Duration::from_secs(2);
 /// Hard cap on a single wire-protocol line. Without this, a peer that never
 /// sends `\n` can grow `read_line`'s buffer without bound (memory exhaustion
 /// from one malformed/hostile LAN connection). Generous for our messages.
-const MAX_LINE_LEN: u64 = 64 * 1024;
+const MAX_LINE_LEN: u64 = 192 * 1024;
+/// Bans kept and sent in a handoff; the oldest go first. (A new identity
+/// evades a ban anyway: approval is what keeps strangers out.)
+const MAX_BANNED: usize = 64;
+/// Approvals passed on in a handoff.
+const MAX_HANDOFF_APPROVED: usize = 128;
 
 /// Sent in every `Join`; the host turns away guests below it with
-/// `RejectReason::Outdated`. 3: 130-bit codes, HKDF, every message signed
-/// by the sender's install key, replay protection (`sync_crypto.rs`).
-pub(crate) const PROTOCOL_VERSION: u32 = 3;
+/// `RejectReason::Outdated`. 4: 260-bit codes, HKDF-SHA-384, every message
+/// signed with the sender's ML-DSA-87 install key (`sync_crypto.rs`).
+pub(crate) const PROTOCOL_VERSION: u32 = 4;
 /// Most LAN join handshakes the host runs at once.
 const MAX_PENDING_HANDSHAKES: usize = 32;
 const MAX_NICKNAME_CHARS: usize = 32;
@@ -79,18 +92,29 @@ const ERR_NOT_IN_ROOM: &str = "sync.error.notInRoom";
 const ERR_NOT_HOST: &str = "sync.error.notHost";
 const ERR_NOT_ALLOWED: &str = "sync.error.notAllowed";
 const ERR_NO_SUCH_MEMBER: &str = "sync.error.noSuchMember";
+const ERR_MEMBER_SILENT: &str = "sync.error.memberSilent";
 const ERR_HOST_GONE: &str = "sync.error.hostGone";
 
-/// `read_line`, but capped at `MAX_LINE_LEN` bytes. If the peer never sends a
-/// newline within the cap, this returns once the limit is hit (as if EOF),
-/// leaving `buf` without a trailing `\n` so decoding rejects it and the
-/// connection gets dropped.
+/// Reads one `\n`-terminated line of at most `MAX_LINE_LEN` bytes into `buf`,
+/// and returns its length; 0 at end of stream. Cancel-safe: a partial line
+/// stays in `buf` for the next call, so the caller clears `buf` only after
+/// using a line. (`read_line` loses what it had read when `select!` drops
+/// it.) A longer line is an error: a peer that never sends `\n` must not
+/// grow the buffer without bound.
 async fn read_line_capped<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
-    buf: &mut String,
+    buf: &mut Vec<u8>,
 ) -> std::io::Result<usize> {
     use tokio::io::AsyncReadExt;
-    (&mut *reader).take(MAX_LINE_LEN).read_line(buf).await
+    let room = MAX_LINE_LEN.saturating_sub(buf.len() as u64);
+    (&mut *reader).take(room).read_until(b'\n', buf).await?;
+    if buf.last() == Some(&b'\n') {
+        Ok(buf.len())
+    } else if buf.len() as u64 >= MAX_LINE_LEN {
+        Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "line too long"))
+    } else {
+        Ok(0)
+    }
 }
 
 /// What a member may do in the room. Only the host's copy counts: it checks
@@ -255,6 +279,9 @@ pub struct SyncPlaybackState {
     pub current_time_secs: f64,
     pub is_playing: bool,
     pub timestamp_ms: u64,
+    /// Guest only, set locally: host clock minus ours.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_clock_offset_ms: Option<i64>,
 }
 
 impl SyncPlaybackState {
@@ -390,8 +417,6 @@ pub(crate) enum WireMessage {
         #[serde(default)]
         protocol: u32,
     },
-    /// LAN beacon body (sealed and signed like everything else).
-    Beacon { tcp_port: u16 },
     State { room: RoomStateWire },
     Playback { state: SyncPlaybackState },
     /// Guest -> host: leaving. Host -> room with `HOST_CLOSED_USER_ID`: the
@@ -400,7 +425,15 @@ pub(crate) enum WireMessage {
     Ack,
     /// Liveness ping, both directions, every
     /// `LivenessConfig::heartbeat_interval`.
-    Heartbeat { user_id: String },
+    Heartbeat {
+        user_id: String,
+        /// Guest: when this was sent, by its clock. Host: likewise.
+        #[serde(default)]
+        sent_ms: u64,
+        /// Host: guest heartbeats heard since the last one (see `clock`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        echoes: Vec<ClockEcho>,
+    },
     /// Guest -> host: a playback request for the whole room.
     Control { user_id: String, action: SyncControl },
     /// Host -> the guest whose `Join` was turned away.
@@ -561,9 +594,9 @@ pub(crate) fn stale_members(
 }
 
 /// The LAN beacon: the room's topic id (see `RoomCipher`) in the clear so
-/// guests skip other rooms cheaply, and the TCP port sealed and signed by
-/// the host, so nobody without the code can point guests elsewhere and the
-/// guest learns the host's key before it connects.
+/// guests skip other rooms cheaply, and the TCP port sealed with the room's
+/// beacon key, so nobody without the code can point guests elsewhere. Who the
+/// host is gets proven in the TCP handshake, not here.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Beacon {
     v: u32,
@@ -625,7 +658,7 @@ struct GuestSession {
     user_id: String,
     /// Messages for the host, drained by `writer_task` (TCP) or the guest
     /// loop (MQTT).
-    outbox: mpsc::UnboundedSender<WireMessage>,
+    outbox: mpsc::Sender<WireMessage>,
     /// TCP only: owns the stream's write half, so aborting it on leave is
     /// also what closes the connection.
     writer_task: Option<tauri::async_runtime::JoinHandle<()>>,
@@ -662,7 +695,7 @@ pub struct SyncRoomManager {
     guest: Mutex<Option<GuestSession>>,
     /// Senders for every connected guest (TCP) and every broker loop
     /// (MQTT), used by `broadcast_to_peers`.
-    peers: Mutex<HashMap<String, mpsc::UnboundedSender<WireMessage>>>,
+    peers: Mutex<HashMap<String, mpsc::Sender<WireMessage>>>,
     /// Host side: when each member was last heard from.
     last_seen: Mutex<HashMap<String, Instant>>,
     /// Bumped on every create/join/leave. Background tasks capture the value
@@ -676,15 +709,29 @@ pub struct SyncRoomManager {
     /// Whether rooms also use the internet (MQTT) transport. Only turned off
     /// by tests that must not depend on public brokers.
     internet_enabled: bool,
-    /// This install's signing key in rooms (`~/.oxitune/sync_identity`).
+    /// This install's signing key in rooms (`~/.oxitune/sync_identity_mldsa87`).
     identity: Arc<Identity>,
     host_book: Mutex<HostBook>,
+    /// Replay state by room topic, outliving reconnects and handoffs.
+    replay: Mutex<HashMap<String, Arc<ReplayGuard>>>,
+    replay_store: Option<Arc<ReplayStore>>,
+    /// Host: guest heartbeats to send back with the next ping.
+    echoes: Mutex<clock::PendingEchoes>,
+    /// Guest: the host's clock compared with ours.
+    clock: Mutex<clock::ClockSync>,
 }
 
 impl Default for SyncRoomManager {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// A member id a guest may pick: short, plain, and not the host's sentinel.
+fn is_user_id(id: &str) -> bool {
+    (1..=MAX_USER_ID_LEN).contains(&id.len())
+        && id != HOST_CLOSED_USER_ID
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn clean_nickname(raw: &str) -> String {
@@ -719,6 +766,10 @@ impl SyncRoomManager {
             internet_enabled,
             identity: Arc::new(Identity::generate()),
             host_book: Mutex::new(HostBook::default()),
+            echoes: Mutex::default(),
+            clock: Mutex::default(),
+            replay: Mutex::new(HashMap::new()),
+            replay_store: None,
         }
     }
 
@@ -727,6 +778,12 @@ impl SyncRoomManager {
     /// restart.
     pub fn with_identity(mut self, identity: Arc<Identity>) -> Self {
         self.identity = identity;
+        self
+    }
+
+    /// Where replay protection survives a restart.
+    pub fn with_replay_file(mut self, path: std::path::PathBuf) -> Self {
+        self.replay_store = Some(Arc::new(ReplayStore::load(path)));
         self
     }
 
@@ -741,7 +798,19 @@ impl SyncRoomManager {
     }
 
     pub(crate) fn cipher(&self, code: &str) -> RoomCipher {
-        RoomCipher::new(code, self.identity.clone())
+        let cipher = RoomCipher::new(code, self.identity.clone());
+        // One entry per room joined in this run.
+        let topic = cipher.topic_id().to_string();
+        let guard = self
+            .replay
+            .lock()
+            .entry(topic.clone())
+            .or_insert_with(|| match &self.replay_store {
+                Some(store) => Arc::new(ReplayGuard::stored(store.clone(), &topic)),
+                None => Arc::default(),
+            })
+            .clone();
+        cipher.with_replay_guard(guard)
     }
 
     /// Whether `member_id` is in the room under the key `sender` (host
@@ -794,12 +863,22 @@ impl SyncRoomManager {
             return Err(RejectReason::Outdated);
         }
         let hash = join.client_hash.clone();
+        if !is_user_id(&join.user_id) {
+            return Err(RejectReason::Closed);
+        }
         let mut guard = self.state.lock();
         let room = guard.as_mut().filter(|r| r.is_host).ok_or(RejectReason::Closed)?;
+        // A member id belongs to the key it joined with (the host's too).
+        if room.members.iter().any(|m| m.id == join.user_id && (m.is_host || m.client_hash != hash)) {
+            return Err(RejectReason::Closed);
+        }
         if room.banned.iter().any(|b| b.client_hash == hash) {
             return Err(RejectReason::Banned);
         }
         let mut book = self.host_book.lock();
+        if book.pending.get(&join.user_id).is_some_and(|p| p.join.client_hash != hash) {
+            return Err(RejectReason::Closed);
+        }
         if room.require_approval && !book.approved.contains(&hash) {
             if book.pending.contains_key(&join.user_id) {
                 return Ok(JoinDecision::Pending { new: false });
@@ -888,6 +967,20 @@ impl SyncRoomManager {
         }
     }
 
+    /// A member's ping: it is alive, and its send time goes back to it.
+    pub(crate) fn note_guest_heartbeat(&self, member_id: &str, sent_ms: u64) {
+        self.touch_member(member_id);
+        if self.last_seen.lock().contains_key(member_id) {
+            self.echoes.lock().heard(member_id, sent_ms, now_ms());
+        }
+    }
+
+    /// Whether a member has missed more than one ping.
+    pub(crate) fn is_silent(&self, member_id: &str) -> bool {
+        let limit = self.liveness.heartbeat_interval * 2;
+        self.last_seen.lock().get(member_id).is_some_and(|seen| seen.elapsed() > limit)
+    }
+
     /// Removes every member silent for longer than the liveness timeout and
     /// returns the updated room if anyone was removed.
     pub(crate) fn evict_stale_members(&self) -> Option<RoomState> {
@@ -908,7 +1001,7 @@ impl SyncRoomManager {
         updated
     }
 
-    pub(crate) fn register_peer(&self, key: String, tx: mpsc::UnboundedSender<WireMessage>) {
+    pub(crate) fn register_peer(&self, key: String, tx: mpsc::Sender<WireMessage>) {
         self.peers.lock().insert(key, tx);
     }
 
@@ -919,7 +1012,9 @@ impl SyncRoomManager {
     pub(crate) fn broadcast_to_peers(&self, msg: &WireMessage) {
         let peers = self.peers.lock();
         for tx in peers.values() {
-            let _ = tx.send(msg.clone());
+            // A connection that stopped draining its queue misses messages;
+            // it is closed by the write timeout or the liveness check.
+            let _ = tx.try_send(msg.clone());
         }
     }
 
@@ -930,7 +1025,7 @@ impl SyncRoomManager {
         reader_task: tauri::async_runtime::JoinHandle<()>,
         shutdown: oneshot::Sender<()>,
         user_id: String,
-        outbox: mpsc::UnboundedSender<WireMessage>,
+        outbox: mpsc::Sender<WireMessage>,
     ) {
         *self.guest.lock() = Some(GuestSession {
             reader_task,
@@ -946,6 +1041,10 @@ impl SyncRoomManager {
     pub(crate) fn handle_guest_message(&self, member_id: &str, msg: WireMessage, sink: &Arc<dyn SyncEventSink>) {
         self.touch_member(member_id);
         let result = match msg {
+            WireMessage::Heartbeat { sent_ms, .. } => {
+                self.note_guest_heartbeat(member_id, sent_ms);
+                Ok(())
+            }
             WireMessage::Control { action, .. } => {
                 self.handle_guest_control(member_id, action, sink);
                 Ok(())
@@ -1012,6 +1111,9 @@ impl SyncRoomManager {
             }
             let ban = BannedMember { client_hash: target.client_hash.clone(), nickname: target.nickname.clone() };
             if !room.banned.contains(&ban) {
+                if room.banned.len() >= MAX_BANNED {
+                    room.banned.remove(0);
+                }
                 room.banned.push(ban.clone());
             }
             let mut book = self.host_book.lock();
@@ -1283,7 +1385,11 @@ async fn accept_loop(
 
 async fn write_sealed(write_half: &mut OwnedWriteHalf, cipher: &RoomCipher, msg: &WireMessage) -> bool {
     match cipher.seal_line(msg) {
-        Some(line) => write_half.write_all(line.as_bytes()).await.is_ok(),
+        // A peer that stops reading must not park this task forever.
+        Some(line) => matches!(
+            tokio::time::timeout(WRITE_TIMEOUT, write_half.write_all(line.as_bytes())).await,
+            Ok(Ok(()))
+        ),
         None => false,
     }
 }
@@ -1297,13 +1403,13 @@ async fn peer_task(
 ) {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
+    let mut line = Vec::new();
 
     match tokio::time::timeout(JOIN_HANDSHAKE_TIMEOUT, read_line_capped(&mut reader, &mut line)).await {
         Ok(Ok(n)) if n > 0 => {}
         _ => return,
     }
-    let join = match cipher.open_line(&line) {
+    let join = match open_frame(&cipher, &line) {
         Some(Opened { msg: WireMessage::Join { user_id, nickname, protocol }, sender }) => {
             JoinRequest { user_id, nickname, client_hash: sender, protocol }
         }
@@ -1349,7 +1455,7 @@ async fn peer_task(
     }
 
     drop(handshake_permit);
-    let (tx, mut rx) = mpsc::unbounded_channel::<WireMessage>();
+    let (tx, mut rx) = mpsc::channel::<WireMessage>(PEER_QUEUE);
     manager.register_peer(member_id.clone(), tx);
     // The current room, not the admission snapshot: approval may have been
     // a while ago.
@@ -1357,8 +1463,10 @@ async fn peer_task(
         manager.announce_room(&room, &sink);
     }
 
+    // The handshake line is used up; from here `line` is cleared only after
+    // a whole line was handled (see `read_line_capped`).
+    line.clear();
     loop {
-        line.clear();
         tokio::select! {
             read_res = read_line_capped(&mut reader, &mut line) => {
                 match read_res {
@@ -1369,10 +1477,11 @@ async fn peer_task(
                     Ok(_) => {
                         // Only lines signed by the key this member joined
                         // with count, even on its own connection.
-                        if let Some(opened) = cipher.open_line(&line).filter(|o| o.sender == member_hash) {
+                        if let Some(opened) = open_frame(&cipher, &line).filter(|o| o.sender == member_hash) {
                             manager.touch_member(&member_id);
                             manager.handle_guest_message(&member_id, opened.msg, &sink);
                         }
+                        line.clear();
                     }
                 }
             }
@@ -1395,6 +1504,11 @@ async fn peer_task(
     }
 }
 
+/// A received line, opened and checked.
+fn open_frame(cipher: &RoomCipher, line: &[u8]) -> Option<Opened> {
+    cipher.open_line(std::str::from_utf8(line).ok()?)
+}
+
 /// Host side: every heartbeat interval, pings every guest, evicts members
 /// silent past the liveness timeout and drops joins nobody approved in time.
 async fn host_liveness_loop(manager: Arc<SyncRoomManager>, sink: Arc<dyn SyncEventSink>, generation: u64) {
@@ -1408,7 +1522,8 @@ async fn host_liveness_loop(manager: Arc<SyncRoomManager>, sink: Arc<dyn SyncEve
         let Some(host_id) = manager.state.lock().as_ref().map(|r| r.current_user_id.clone()) else {
             return;
         };
-        manager.broadcast_to_peers(&WireMessage::Heartbeat { user_id: host_id });
+        let echoes = manager.echoes.lock().take();
+        manager.broadcast_to_peers(&WireMessage::Heartbeat { user_id: host_id, sent_ms: now_ms(), echoes });
         if let Some(room) = manager.evict_stale_members() {
             manager.announce_room(&room, &sink);
         }
@@ -1418,8 +1533,18 @@ async fn host_liveness_loop(manager: Arc<SyncRoomManager>, sink: Arc<dyn SyncEve
     }
 }
 
-async fn beacon_loop(cipher: Arc<RoomCipher>, tcp_port: u16) {
+/// The datagram announcing a host on the LAN.
+fn beacon_payload(cipher: &RoomCipher, tcp_port: u16) -> Option<Vec<u8>> {
     use base64::Engine;
+    let beacon = Beacon {
+        v: PROTOCOL_VERSION,
+        t: cipher.topic_id().to_string(),
+        p: base64::engine::general_purpose::STANDARD.encode(cipher.seal_beacon(tcp_port)?),
+    };
+    serde_json::to_vec(&beacon).ok()
+}
+
+async fn beacon_loop(cipher: Arc<RoomCipher>, tcp_port: u16) {
     let sock = match UdpSocket::bind("0.0.0.0:0").await {
         Ok(s) => s,
         Err(_) => return,
@@ -1428,14 +1553,7 @@ async fn beacon_loop(cipher: Arc<RoomCipher>, tcp_port: u16) {
         return;
     }
     loop {
-        // Sealed fresh each time: a new counter, so guests' replay checks
-        // never see the same beacon twice.
-        let sealed = cipher.seal_msg(&WireMessage::Beacon { tcp_port }).map(|p| Beacon {
-            v: PROTOCOL_VERSION,
-            t: cipher.topic_id().to_string(),
-            p: base64::engine::general_purpose::STANDARD.encode(p),
-        });
-        if let Some(payload) = sealed.and_then(|b| serde_json::to_vec(&b).ok()) {
+        if let Some(payload) = beacon_payload(&cipher, tcp_port) {
             let _ = sock.send_to(&payload, ("255.255.255.255", DISCOVERY_UDP_PORT)).await;
         }
         tokio::time::sleep(BEACON_INTERVAL).await;
@@ -1524,15 +1642,33 @@ async fn join_inner(
     expected_hosts: &[String],
 ) -> Result<RoomState, String> {
     let cipher = Arc::new(manager.cipher(code));
-    match discover_host(&cipher, expected_hosts).await {
-        Ok((host_addr, host_hash)) => {
-            connect_to_host(manager, sink, host_addr, nickname.to_string(), cipher, &[host_hash]).await
+    // A beacon only says where to try: the handshake authenticates the host,
+    // so an address that fails it is skipped and the search goes on.
+    let mut tried = Vec::new();
+    let mut failure = None;
+    while tried.len() < MAX_LAN_CANDIDATES {
+        let Ok(host_addr) = discover_host(&cipher, &tried).await else {
+            break;
+        };
+        match connect_to_host(manager, sink.clone(), host_addr, nickname.to_string(), cipher.clone(), expected_hosts).await {
+            Ok(room) => return Ok(room),
+            // The room's own answer is final.
+            Err(e) if is_rejection(&e) => return Err(e),
+            Err(e) => failure = Some(e),
         }
-        Err(_) if manager.internet_enabled => {
-            crate::p2p_sync::join_room(manager, sink, cipher, nickname.to_string(), expected_hosts.to_vec()).await
-        }
-        Err(_) => Err(ERR_NOT_FOUND.to_string()),
+        tried.push(host_addr);
     }
+    if manager.internet_enabled {
+        crate::p2p_sync::join_room(manager, sink, cipher, nickname.to_string(), expected_hosts.to_vec()).await
+    } else {
+        Err(failure.unwrap_or_else(|| ERR_NOT_FOUND.to_string()))
+    }
+}
+
+fn is_rejection(error: &str) -> bool {
+    [RejectReason::Banned, RejectReason::Full, RejectReason::Closed, RejectReason::Outdated, RejectReason::Denied]
+        .into_iter()
+        .any(|reason| reason.message_key() == error)
 }
 
 /// The TCP join handshake, split out so tests can connect over loopback
@@ -1561,7 +1697,7 @@ async fn connect_to_host(
 
     let mut wait = JOIN_HANDSHAKE_TIMEOUT;
     let initial_wire = loop {
-        let mut line = String::new();
+        let mut line = Vec::new();
         let n = tokio::time::timeout(wait, read_line_capped(&mut reader, &mut line))
             .await
             .map_err(|_| "Timed out waiting for host confirmation.".to_string())?
@@ -1569,7 +1705,7 @@ async fn connect_to_host(
         if n == 0 {
             return Err("Host closed the connection (room may be full or closed).".to_string());
         }
-        let Some(Opened { msg, sender }) = cipher.open_line(&line) else {
+        let Some(Opened { msg, sender }) = open_frame(&cipher, &line) else {
             return Err("Unexpected response from host.".to_string());
         };
         let from_expected = expected_hosts.is_empty() || expected_hosts.contains(&sender);
@@ -1577,8 +1713,8 @@ async fn connect_to_host(
             WireMessage::State { room } if room.has_member(&user_id) && host_state_trusted(&room, &sender, expected_hosts) => {
                 break room
             }
-            WireMessage::Rejected { reason, .. } if from_expected => return Err(reason.message_key()),
-            WireMessage::Pending { .. } if from_expected => {
+            WireMessage::Rejected { user_id: to, reason } if from_expected && to == user_id => return Err(reason.message_key()),
+            WireMessage::Pending { user_id: to } if from_expected && to == user_id => {
                 sink.join_pending();
                 wait = APPROVAL_TIMEOUT;
             }
@@ -1602,7 +1738,7 @@ async fn connect_to_host(
         generation,
         cipher.clone(),
     ));
-    let (outbox, outbox_rx) = mpsc::unbounded_channel();
+    let (outbox, outbox_rx) = mpsc::channel(PEER_QUEUE);
     let writer_task = tauri::async_runtime::spawn(guest_writer_loop(
         write_half,
         user_id.clone(),
@@ -1621,6 +1757,11 @@ async fn connect_to_host(
     Ok(local_room)
 }
 
+/// A guest's ping, stamped with the time it leaves.
+pub(crate) fn heartbeat(user_id: &str) -> WireMessage {
+    WireMessage::Heartbeat { user_id: user_id.to_string(), sent_ms: now_ms(), echoes: Vec::new() }
+}
+
 /// TCP guest side: pings the host every interval and forwards the outbox.
 /// Owns the write half, so when this task ends the connection's sending side
 /// closes and the host sees the guest go.
@@ -1628,7 +1769,7 @@ async fn guest_writer_loop(
     mut write_half: OwnedWriteHalf,
     user_id: String,
     interval: Duration,
-    mut outbox: mpsc::UnboundedReceiver<WireMessage>,
+    mut outbox: mpsc::Receiver<WireMessage>,
     cipher: Arc<RoomCipher>,
 ) {
     let mut ticker = tokio::time::interval(interval);
@@ -1636,7 +1777,7 @@ async fn guest_writer_loop(
     ticker.tick().await; // immediate; the Join just proved we're alive
     loop {
         let msg = tokio::select! {
-            _ = ticker.tick() => WireMessage::Heartbeat { user_id: user_id.clone() },
+            _ = ticker.tick() => heartbeat(&user_id),
             next = outbox.recv() => match next {
                 Some(msg) => msg,
                 None => return,
@@ -1686,7 +1827,15 @@ pub(crate) fn apply_host_message(
             }
             None => Some(None), // a newer session owns the state now
         },
-        WireMessage::Playback { state } => {
+        WireMessage::Heartbeat { sent_ms, echoes, .. } => {
+            let now = now_ms();
+            if let Some(echo) = echoes.iter().find(|e| e.user_id == my_id) {
+                manager.clock.lock().add(generation, echo.sent_ms, echo.received_ms, sent_ms, now);
+            }
+            None
+        }
+        WireMessage::Playback { mut state } => {
+            state.host_clock_offset_ms = manager.clock.lock().offset_ms(generation);
             if !manager.apply_remote_playback(state.clone(), generation) {
                 return Some(None);
             }
@@ -1717,7 +1866,7 @@ async fn guest_reader_loop(
     cipher: Arc<RoomCipher>,
 ) {
     let silence_limit = manager.liveness.timeout;
-    let mut line = String::new();
+    let mut line = Vec::new();
     let end = loop {
         line.clear();
         // The host pings every heartbeat interval, so a read that waits past
@@ -1732,7 +1881,7 @@ async fn guest_reader_loop(
             // is a crash or a lost network.
             Ok(Ok(0)) | Ok(Err(_)) => break GuestEnd::Left(LeaveReason::Lost),
             Ok(Ok(_)) => {
-                let Some(opened) = cipher.open_line(&line) else {
+                let Some(opened) = open_frame(&cipher, &line) else {
                     continue;
                 };
                 match apply_host_message(&manager, &sink, &my_id, generation, opened) {
@@ -1904,20 +2053,20 @@ async fn resume_room(
     start_hosting(manager, sink, room, book).await
 }
 
-async fn discover_host(cipher: &RoomCipher, expected_hosts: &[String]) -> Result<(SocketAddr, String), String> {
-    discover_host_on_port(DISCOVERY_UDP_PORT, cipher, expected_hosts, DISCOVERY_TIMEOUT).await
+async fn discover_host(cipher: &RoomCipher, skip: &[SocketAddr]) -> Result<SocketAddr, String> {
+    discover_host_on_port(DISCOVERY_UDP_PORT, cipher, skip, DISCOVERY_TIMEOUT).await
 }
 
-/// Waits for a beacon of our room: right topic id, port sealed with the
-/// room key and signed (by one of `expected_hosts`, when given). Returns the
-/// host's address (the beacon's source IP, only ever used to connect; the
-/// TCP handshake still has to prove the key) and the signer's hash.
+/// Waits for a beacon of our room: right topic id and a port sealed with the
+/// room's beacon key. Returns where to connect (the beacon's source IP and
+/// that port), skipping addresses already tried. Nothing here says who the
+/// host is; `connect_to_host` verifies that.
 async fn discover_host_on_port(
     discovery_port: u16,
     cipher: &RoomCipher,
-    expected_hosts: &[String],
+    skip: &[SocketAddr],
     timeout_budget: Duration,
-) -> Result<(SocketAddr, String), String> {
+) -> Result<SocketAddr, String> {
     use base64::Engine;
     let sock = UdpSocket::bind(("0.0.0.0", discovery_port)).await.map_err(|_| {
         format!("Couldn't listen for the host on port {discovery_port}: another Oxitune may be searching already.")
@@ -1938,9 +2087,10 @@ async fn discover_host_on_port(
         let Ok(sealed) = base64::engine::general_purpose::STANDARD.decode(&beacon.p) else {
             continue;
         };
-        if let Some(Opened { msg: WireMessage::Beacon { tcp_port }, sender }) = cipher.open_msg(&sealed) {
-            if tcp_port != 0 && (expected_hosts.is_empty() || expected_hosts.contains(&sender)) {
-                return Ok((SocketAddr::new(src.ip(), tcp_port), sender));
+        if let Some(port) = cipher.open_beacon(&sealed) {
+            let addr = SocketAddr::new(src.ip(), port);
+            if !skip.contains(&addr) {
+                return Ok(addr);
             }
         }
     }
@@ -1969,7 +2119,7 @@ fn act_or_ask(
     let guest = guard.as_ref().ok_or(ERR_NOT_IN_ROOM)?;
     guest
         .outbox
-        .send(as_guest(guest.user_id.clone()))
+        .try_send(as_guest(guest.user_id.clone()))
         .map_err(|_| ERR_HOST_GONE.to_string())
 }
 
@@ -1983,7 +2133,7 @@ pub fn send_control(manager: &Arc<SyncRoomManager>, action: SyncControl) -> Resu
     log::info!("Listen Together: asking the host for {action:?}");
     guest
         .outbox
-        .send(WireMessage::Control { user_id: guest.user_id.clone(), action })
+        .try_send(WireMessage::Control { user_id: guest.user_id.clone(), action })
         .map_err(|_| ERR_HOST_GONE.to_string())
 }
 
@@ -2080,6 +2230,11 @@ pub fn queue_take_next(manager: &Arc<SyncRoomManager>, sink: &Arc<dyn SyncEventS
 /// Host: gives the room to `member_id` and rejoins it as a guest.
 pub fn transfer_host(manager: &Arc<SyncRoomManager>, sink: Arc<dyn SyncEventSink>, member_id: &str) -> Result<(), String> {
     let handoff = manager.handoff_message(Some(member_id))?;
+    // Handing the room to someone whose connection just dropped would leave
+    // it without a host, long before the liveness check removes them.
+    if manager.is_silent(member_id) {
+        return Err(ERR_MEMBER_SILENT.into());
+    }
     let last_room = manager.get_room_state().ok_or(ERR_NOT_IN_ROOM)?;
     manager.broadcast_to_peers(&handoff);
     stop_hosting(manager);
@@ -2281,6 +2436,7 @@ mod tests {
             current_time_secs: 1.0,
             is_playing: true,
             timestamp_ms: now_ms(),
+            host_clock_offset_ms: None,
         }
     }
 
@@ -2296,13 +2452,93 @@ mod tests {
         connect_to_host(guest, sink, addr, nickname.to_string(), Arc::new(guest.cipher(&code)), &[]).await
     }
 
+    /// A full room over the real LAN path (UDP discovery, then TCP) with the
+    /// app's own timings. Needs a network where broadcasts arrive and nobody
+    /// else listens on 47863:
+    /// `unshare -rn sh -c 'ip link set lo up; ip link add d0 type dummy;
+    /// ip addr add 10.9.0.1/24 broadcast 10.9.0.255 dev d0; ip link set d0 up;
+    /// ip route add default dev d0; <test binary> --ignored --nocapture load_'`
+    /// On Windows it runs as is: `cargo test load_full -- --ignored --nocapture`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "load test: needs LAN broadcast"]
+    async fn load_full_room_over_lan() {
+        // The counters come from /proc, so they are only reported on Linux.
+        /// Bytes sent so far on every interface of this network namespace.
+        fn sent_bytes() -> Option<u64> {
+            let table = std::fs::read_to_string("/proc/net/dev").ok()?;
+            Some(table.lines().skip(2).filter_map(|l| l.split(':').nth(1)?.split_whitespace().nth(8)?.parse::<u64>().ok()).sum())
+        }
+        fn cpu_ticks() -> Option<u64> {
+            let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+            let fields: Vec<&str> = stat.rsplit(')').next()?.split_whitespace().collect();
+            Some(fields.get(11)?.parse::<u64>().ok()? + fields.get(12)?.parse::<u64>().ok()?)
+        }
+        fn rss_kib() -> Option<u64> {
+            let status = std::fs::read_to_string("/proc/self/status").ok()?;
+            status.lines().find_map(|l| l.strip_prefix("VmRSS:")?.split_whitespace().next()?.parse().ok())
+        }
+        const SECONDS: u32 = 60;
+
+        let rss_before = rss_kib();
+        let host = local_install("host");
+        let host_sink: Arc<dyn SyncEventSink> = Arc::new(RecordingSink::default());
+        let code = create_room(&host, host_sink.clone(), "Host".into()).await.unwrap().room_code;
+
+        let mut guests = Vec::new();
+        let started = Instant::now();
+        for i in 1..MAX_MEMBERS {
+            let guest = local_install(&format!("guest-{i}"));
+            let sink = Arc::new(RecordingSink::default());
+            join_room(&guest, sink.clone(), code.clone(), format!("Guest {i}")).await.unwrap_or_else(|e| panic!("guest {i}: {e}"));
+            guests.push((guest, sink));
+        }
+        println!("{} guests joined in {:?}", guests.len(), started.elapsed());
+        let extra = local_install("one-too-many");
+        let refused = join_room(&extra, Arc::new(RecordingSink::default()), code.clone(), "Extra".into()).await;
+        assert_eq!(refused.unwrap_err(), RejectReason::Full.message_key());
+
+        let (bytes, cpu) = (sent_bytes(), cpu_ticks());
+        let (mut worst, mut total) = (Duration::ZERO, Duration::ZERO);
+        for i in 0..SECONDS {
+            let state = SyncPlaybackState { current_time_secs: f64::from(i), ..playing("AAAAAAAAAA1") };
+            let sent = Instant::now();
+            broadcast_playback(&host, &host_sink, state);
+            let arrived = wait_until(
+                || guests.iter().all(|(g, _)| g.get_room_state().and_then(|r| r.playback_state).is_some_and(|p| p.current_time_secs == f64::from(i))),
+                Duration::from_secs(1),
+            )
+            .await;
+            assert!(arrived, "update {i} did not reach everyone within 1 s");
+            worst = worst.max(sent.elapsed());
+            total += sent.elapsed();
+            tokio::time::sleep(Duration::from_secs(1).saturating_sub(sent.elapsed())).await;
+        }
+        println!("fan-out to all: mean {:?}, worst {worst:?} (polled every 10 ms)", total / SECONDS);
+        if let (Some(sent_before), Some(cpu_before), Some(rss_start), Some(sent_now), Some(cpu_now), Some(rss_now)) =
+            (bytes, cpu, rss_before, sent_bytes(), cpu_ticks(), rss_kib())
+        {
+            // Linux reports ticks of 1/100 s.
+            println!(
+                "{:.1} kB/s on the wire for the whole room; {:.1}% of one core for all {MAX_MEMBERS} endpoints; RSS +{} MiB",
+                (sent_now - sent_before) as f64 / f64::from(SECONDS) / 1000.0,
+                (cpu_now - cpu_before) as f64 / f64::from(SECONDS),
+                rss_now.saturating_sub(rss_start) / 1024,
+            );
+        }
+
+        assert_eq!(host.get_room_state().unwrap().members.len(), MAX_MEMBERS, "nobody dropped");
+        assert!(guests.iter().all(|(g, s)| s.left.lock().is_empty() && !g.get_room_state().unwrap().reconnecting));
+        guests.iter().for_each(|(g, _)| leave_room(g));
+        leave_room(&host);
+    }
+
     // --- Basics ---------------------------------------------------------
 
     #[test]
     fn test_generate_room_code_format() {
         let code = generate_room_code();
         assert!(code.starts_with("OXI-"));
-        assert_eq!(code.len(), 30);
+        assert_eq!(code.len(), 56);
         assert!(code[4..].chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()));
         assert_ne!(generate_room_code(), code);
     }
@@ -2317,7 +2553,7 @@ mod tests {
         let json = serde_json::to_string(&msg).unwrap();
         match serde_json::from_str(&json).unwrap() {
             WireMessage::Join { user_id, nickname, protocol } => {
-                assert_eq!((user_id.as_str(), nickname.as_str(), protocol), ("user-1", "Alex", 3));
+                assert_eq!((user_id.as_str(), nickname.as_str(), protocol), ("user-1", "Alex", 4));
             }
             _ => panic!("wrong variant"),
         }
@@ -2382,6 +2618,52 @@ mod tests {
         assert!(local.banned.is_empty() && local.pending.is_empty());
     }
 
+    /// Idle strangers fill the handshake slots, no further, and lose them
+    /// again after the handshake timeout.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_unfinished_handshakes_are_capped_and_expire() {
+        use tokio::io::AsyncReadExt;
+        let host = local_manager();
+        create_room(&host, noop_sink(), "Host".into()).await.unwrap();
+        let port = host.host.lock().as_ref().unwrap().port;
+        let connect = || TcpStream::connect(("127.0.0.1", port));
+        // True if the host closes the connection within `wait`.
+        async fn closed(stream: &mut TcpStream, wait: Duration) -> bool {
+            matches!(tokio::time::timeout(wait, stream.read(&mut [0u8; 1])).await, Ok(Ok(0) | Err(_)))
+        }
+
+        let mut idle = Vec::new();
+        for _ in 0..MAX_PENDING_HANDSHAKES {
+            idle.push(connect().await.unwrap());
+        }
+        let mut extra = connect().await.unwrap();
+        assert!(closed(&mut extra, Duration::from_secs(2)).await, "one over the cap is dropped at once");
+        assert!(!closed(&mut idle[0], Duration::from_millis(200)).await);
+        for stream in &mut idle {
+            assert!(closed(stream, JOIN_HANDSHAKE_TIMEOUT + Duration::from_secs(2)).await, "idle ones time out");
+        }
+        let mut after = connect().await.unwrap();
+        assert!(!closed(&mut after, Duration::from_millis(500)).await, "and free their slots");
+    }
+
+    /// A peer that stops reading can't park the writer for good.
+    #[tokio::test]
+    async fn test_writing_to_a_peer_that_stops_reading_gives_up() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _silent = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let (_read, mut write) = stream.into_split();
+        let cipher = local_manager().cipher(&generate_room_code());
+        let big = WireMessage::Rejected { user_id: "x".repeat(64 * 1024), reason: RejectReason::Banned };
+        let start = std::time::Instant::now();
+        let gave_up = tokio::time::timeout(WRITE_TIMEOUT * 3, async {
+            while write_sealed(&mut write, &cipher, &big).await {}
+        })
+        .await;
+        assert!(gave_up.is_ok());
+        assert!(start.elapsed() >= WRITE_TIMEOUT);
+    }
+
     #[test]
     fn test_nicknames_are_trimmed_and_capped() {
         assert_eq!(clean_nickname("  Ola \n"), "Ola");
@@ -2395,16 +2677,16 @@ mod tests {
         let mut buf_reader = BufReader::new(reader);
         let write_task = tokio::spawn(async move {
             let chunk = vec![b'a'; 8192];
-            for _ in 0..16 {
+            for _ in 0..24 {
                 let _ = writer.write_all(&chunk).await;
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         });
-        let mut line = String::new();
+        let mut line = Vec::new();
         let result = tokio::time::timeout(Duration::from_secs(2), read_line_capped(&mut buf_reader, &mut line)).await;
-        let n = result.expect("must not block forever").expect("capped read should succeed");
-        assert!(n as u64 <= MAX_LINE_LEN);
-        assert!(!line.ends_with('\n'));
+        let error = result.expect("must not block forever").expect_err("an endless line is refused");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(line.len() as u64, MAX_LINE_LEN);
         write_task.abort();
     }
 
@@ -2889,6 +3171,39 @@ mod tests {
         fake.abort();
     }
 
+    /// Regression: confirming a hand-over to someone whose connection had
+    /// just dropped left the room without a host and said nothing.
+    #[test]
+    fn test_no_hand_over_to_a_silent_member() {
+        let host = local_install("install-of-host");
+        let mut room = room_with(&[("host", true), ("gone", false)]);
+        room.is_host = true;
+        host.set_local_room(room);
+        let silent_since = Instant::now() - host.liveness.heartbeat_interval * 3;
+        host.last_seen.lock().insert("gone".into(), silent_since);
+
+        assert_eq!(transfer_host(&host, noop_sink(), "gone"), Err(ERR_MEMBER_SILENT.to_string()));
+        assert!(host.get_room_state().unwrap().is_host);
+        assert_eq!(transfer_host(&host, noop_sink(), "nobody"), Err(ERR_NO_SUCH_MEMBER.to_string()));
+    }
+
+    /// Guest pings come back in the host's, and give the guest the offset
+    /// between the two clocks (none here: one machine).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_guest_measures_the_host_clock() {
+        let host = fast_manager();
+        let guest = fast_manager();
+        create_room(&host, noop_sink(), "Host".to_string()).await.unwrap();
+        lan_join(&guest, noop_sink(), &host, "Me").await.unwrap();
+        let generation = guest.session_gen.load(Ordering::SeqCst);
+        let measured = || guest.clock.lock().offset_ms(generation);
+
+        assert!(wait_until(|| measured().is_some(), Duration::from_secs(5)).await);
+        assert!(measured().unwrap().abs() < 100, "{:?}", measured());
+        leave_room(&guest);
+        end_room(&host);
+    }
+
     // --- Protocol 3: who may speak for whom -----------------------------
 
     /// A guest in a room whose host is `install-of-host`.
@@ -2979,69 +3294,160 @@ mod tests {
 
     // --- LAN transport ----------------------------------------------------
 
-    /// Regression: beacons used to be read into 512 bytes, and a signed
-    /// beacon is longer whenever the host's random session id has many
-    /// digits, so some hosts were randomly invisible on the LAN.
+    /// The largest messages a full room can make must fit both transports.
+    #[tokio::test]
+    async fn test_a_full_room_state_fits_a_wire_line() {
+        let host = local_manager();
+        let room = create_room(&host, noop_sink(), "Host".to_string()).await.unwrap();
+        // JSON doubles quotes; the emoji is four bytes a character.
+        let wide = "\u{1F3B5}".repeat(1000);
+        let quotes = "\"".repeat(1000);
+        for i in 0..MAX_MEMBERS * 2 {
+            let _ = host.admit_member(JoinRequest {
+                user_id: format!("{i:0>64}"),
+                nickname: wide.clone(),
+                client_hash: client_hash(&format!("m{i}")),
+                protocol: PROTOCOL_VERSION,
+            });
+        }
+        let sink = noop_sink();
+        for i in 0..200 {
+            let text = if i % 2 == 0 { &quotes } else { &wide };
+            let _ = queue_add(&host, &sink, "dQw4w9WgXcQ", text, text, false);
+        }
+        let members: Vec<String> = host.get_room_state().unwrap().members.iter().map(|m| m.id.clone()).collect();
+        for id in members.iter().filter(|id| **id != room.current_user_id) {
+            host.kick(&room.current_user_id, id, &sink).unwrap();
+        }
+        let full = host.get_room_state().unwrap();
+        let handoff = WireMessage::HostHandoff {
+            new_host_id: "x".repeat(64),
+            room: RoomStateWire::from(&full),
+            banned: full.banned.clone(),
+            approved: vec![client_hash("a"); MAX_HANDOFF_APPROVED],
+        };
+        let line = host.cipher(&full.room_code).seal_line(&handoff).unwrap();
+        println!("queue {}, banned {}, line {} bytes", full.queue.len(), full.banned.len(), line.len());
+        assert!((line.len() as u64) < MAX_LINE_LEN, "{} bytes", line.len());
+        // MQTT carries the sealed bytes, not base64.
+        let sealed = host.cipher(&full.room_code).seal_msg(&handoff).unwrap();
+        assert!(sealed.len() + 1024 < crate::p2p_sync::MAX_MQTT_PACKET, "{} bytes", sealed.len());
+        end_room(&host);
+    }
+
+    /// Regression: signed beacons were ~10 KB and needed IP fragmentation.
     #[test]
-    fn test_largest_beacon_fits_the_read_buffer() {
-        use base64::Engine;
+    fn test_beacon_fits_one_unfragmented_datagram() {
         let c = test_cipher(&generate_room_code());
-        let body = c.seal_msg(&WireMessage::Beacon { tcp_port: u16::MAX }).unwrap();
-        let beacon = serde_json::to_vec(&Beacon {
-            v: PROTOCOL_VERSION,
-            t: c.topic_id().to_string(),
-            p: base64::engine::general_purpose::STANDARD.encode(body),
-        })
-        .unwrap();
-        // Worst case: counter and session id at their longest (20 digits each).
-        let worst = beacon.len() + 2 * 20;
-        assert!(worst < MAX_BEACON_BYTES, "{worst} bytes");
+        let size = beacon_payload(&c, u16::MAX).unwrap().len();
+        // The smallest MTU any IPv6 link has, less headers, is far above.
+        assert!(size < 200, "{size} bytes");
+        assert!(size < MAX_BEACON_BYTES);
     }
 
     #[tokio::test]
     async fn test_discover_needs_a_beacon_sealed_by_the_room() {
-        use base64::Engine;
         let test_port = 47900;
         let code = generate_room_code();
         let host = RoomCipher::new(&code, Arc::new(Identity::for_test("host")));
-        let seal = |c: &RoomCipher, port: u16| {
-            serde_json::to_vec(&Beacon {
-                v: PROTOCOL_VERSION,
-                t: c.topic_id().to_string(),
-                p: base64::engine::general_purpose::STANDARD.encode(c.seal_msg(&WireMessage::Beacon { tcp_port: port }).unwrap()),
-            })
-            .unwrap()
-        };
         // Someone on the LAN copies the topic id but can't seal the port.
         let forged = serde_json::to_vec(&Beacon { v: PROTOCOL_VERSION, t: host.topic_id().into(), p: "AAAA".into() }).unwrap();
-        let real = seal(&host, 5555);
-        let sender_task = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            let sock = UdpSocket::bind("0.0.0.0:0").await.unwrap();
-            sock.send_to(&forged, (Ipv4Addr::LOCALHOST, test_port)).await.unwrap();
-            sock.send_to(&real, (Ipv4Addr::LOCALHOST, test_port)).await.unwrap();
-        });
+        let real = beacon_payload(&host, 5555).unwrap();
+        let second = beacon_payload(&host, 6666).unwrap();
+        let send = |port: u16, datagrams: Vec<Vec<u8>>| {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let sock = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+                for d in datagrams {
+                    sock.send_to(&d, (Ipv4Addr::LOCALHOST, port)).await.unwrap();
+                }
+            })
+        };
+        let task = send(test_port, vec![forged, real.clone()]);
         let guest = test_cipher(&code);
-        let (addr, signer) = discover_host_on_port(test_port, &guest, &[], Duration::from_secs(2))
+        let addr = discover_host_on_port(test_port, &guest, &[], Duration::from_secs(2))
             .await
             .expect("expected to discover the host");
-        sender_task.await.unwrap();
-        assert_eq!(addr.port(), 5555);
-        assert_eq!(signer, client_hash("host"));
-
-        // Another room's beacon, or one from a host we don't expect, is ignored.
-        let other = test_cipher(&generate_room_code());
-        let miss = discover_host_on_port(47901, &other, &[], Duration::from_millis(300)).await;
-        assert!(miss.is_err());
-        let beacon = seal(&host, 6666);
-        let task = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            let sock = UdpSocket::bind("0.0.0.0:0").await.unwrap();
-            sock.send_to(&beacon, (Ipv4Addr::LOCALHOST, 47902)).await.unwrap();
-        });
-        let wrong_host = discover_host_on_port(47902, &test_cipher(&code), &[client_hash("someone-else")], Duration::from_millis(500)).await;
         task.await.unwrap();
-        assert!(wrong_host.is_err());
+        assert_eq!(addr.port(), 5555);
+
+        // An address that already failed is skipped for the next one.
+        let task = send(47901, vec![real.clone(), second]);
+        let next = discover_host_on_port(47901, &guest, &[addr], Duration::from_secs(2)).await.unwrap();
+        task.await.unwrap();
+        assert_eq!(next.port(), 6666);
+
+        // Another room's beacon is ignored.
+        let other = test_cipher(&generate_room_code());
+        let task = send(47902, vec![real]);
+        assert!(discover_host_on_port(47902, &other, &[], Duration::from_millis(500)).await.is_err());
+        task.await.unwrap();
+    }
+
+    /// Regression: a `Join` naming a current member's id, signed by another
+    /// key, took over that member's connection and role.
+    #[tokio::test]
+    async fn test_a_member_id_cannot_be_taken_over() {
+        let host = local_manager();
+        let room = create_room(&host, noop_sink(), "Host".to_string()).await.unwrap();
+        let join = |id: &str, who: &str| {
+            host.admit_member(JoinRequest {
+                user_id: id.into(),
+                nickname: "N".into(),
+                client_hash: client_hash(who),
+                protocol: PROTOCOL_VERSION,
+            })
+        };
+        assert!(matches!(join("user-victim", "victim"), Ok(JoinDecision::Admitted(_))));
+        assert_eq!(join("user-victim", "mallory").err(), Some(RejectReason::Closed));
+        assert!(host.member_is("user-victim", &client_hash("victim")));
+        assert!(matches!(join("user-victim", "victim"), Ok(JoinDecision::Admitted(_))), "its owner may repeat");
+        assert_eq!(join(&room.current_user_id, "mallory").err(), Some(RejectReason::Closed), "the host's id");
+        for bad in ["", HOST_CLOSED_USER_ID, "a b", &"x".repeat(MAX_USER_ID_LEN + 1)] {
+            assert_eq!(join(bad, "mallory").err(), Some(RejectReason::Closed), "{bad:?}");
+        }
+        // Nor a join still waiting for approval.
+        host.state.lock().as_mut().unwrap().require_approval = true;
+        assert!(matches!(join("user-waiting", "w"), Ok(JoinDecision::Pending { new: true })));
+        assert_eq!(join("user-waiting", "mallory").err(), Some(RejectReason::Closed));
+        end_room(&host);
+    }
+
+    /// Regression: a LAN guest took a `Rejected` meant for someone else as
+    /// its own answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_a_rejection_for_another_member_is_not_ours() {
+        let code = generate_room_code();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host = test_cipher(&code);
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let other = WireMessage::Rejected { user_id: "user-other".into(), reason: RejectReason::Banned };
+            stream.write_all(host.seal_line(&other).unwrap().as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        });
+        let guest = local_manager();
+        let cipher = Arc::new(guest.cipher(&code));
+        let error = connect_to_host(&guest, noop_sink(), addr, "G".into(), cipher, &[]).await.unwrap_err();
+        assert!(!is_rejection(&error), "{error}");
+        server.await.unwrap();
+    }
+
+    /// Regression: `select!` dropping a half-done `read_line` lost the bytes
+    /// already read, so a message that arrived in pieces while the host had
+    /// something to send was corrupted.
+    #[tokio::test]
+    async fn test_a_cancelled_read_keeps_the_partial_line() {
+        let (mut tx, rx) = tokio::io::duplex(64);
+        let mut reader = BufReader::new(rx);
+        let mut line = Vec::new();
+        tx.write_all(b"first half, ").await.unwrap();
+        let cancelled = tokio::time::timeout(Duration::from_millis(50), read_line_capped(&mut reader, &mut line)).await;
+        assert!(cancelled.is_err());
+        tx.write_all(b"second half\n").await.unwrap();
+        let n = read_line_capped(&mut reader, &mut line).await.unwrap();
+        assert_eq!(&line[..n], b"first half, second half\n");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

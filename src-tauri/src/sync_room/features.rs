@@ -12,6 +12,9 @@ pub const REACTIONS: &[&str] = &["🔥", "❤️", "😂", "👏", "😮", "💃
 const REACTION_COOLDOWN: Duration = Duration::from_millis(800);
 const MAX_QUEUE: usize = 100;
 const MAX_TITLE_CHARS: usize = 200;
+/// Most title and artist bytes in the whole queue. The queue travels in every
+/// room state, which must fit `MAX_LINE_LEN` and the MQTT packet limit.
+const MAX_QUEUE_TEXT_BYTES: usize = 32 * 1024;
 
 /// The member who takes over when the host leaves without picking someone:
 /// highest role first, then whoever joined earliest. Every peer computes the
@@ -124,6 +127,12 @@ impl SyncRoomManager {
     /// Whether `user_id` waits for approval under the key `sender`.
     pub(crate) fn pending_is(&self, user_id: &str, sender: &str) -> bool {
         self.host_book.lock().pending.get(user_id).is_some_and(|p| p.join.client_hash == sender)
+    }
+
+    /// Whether another key's join is already waiting under `user_id`. On
+    /// MQTT such a repeat gets no answer: one would reach the real guest.
+    pub(crate) fn pending_by_other(&self, user_id: &str, sender: &str) -> bool {
+        self.host_book.lock().pending.get(user_id).is_some_and(|p| p.join.client_hash != sender)
     }
 
     /// A waiting guest went away (its connection closed or timed out).
@@ -252,6 +261,11 @@ impl SyncRoomManager {
                 return Err("sync.error.queueFull".into());
             }
             let title = clean_text(title, MAX_TITLE_CHARS);
+            let artist = clean_text(artist, MAX_TITLE_CHARS);
+            let queued: usize = room.queue.iter().map(|i| i.title.len() + i.artist.len()).sum();
+            if queued + title.len() + artist.len() > MAX_QUEUE_TEXT_BYTES {
+                return Err("sync.error.queueFull".into());
+            }
             let item = QueueItem {
                 id: {
                     let mut book = self.host_book.lock();
@@ -260,7 +274,7 @@ impl SyncRoomManager {
                 },
                 video_id: video_id.to_string(),
                 title: if title.is_empty() { video_id.to_string() } else { title },
-                artist: clean_text(artist, MAX_TITLE_CHARS),
+                artist,
                 added_by: adder.nickname.clone(),
                 added_by_id: member_id.to_string(),
             };
@@ -356,7 +370,7 @@ impl SyncRoomManager {
                 .ok_or(ERR_NO_SUCH_MEMBER)?,
             None => pick_successor(&room.members).ok_or("sync.error.noSuccessor")?,
         };
-        let approved = self.host_book.lock().approved.iter().cloned().collect();
+        let approved = self.host_book.lock().approved.iter().take(MAX_HANDOFF_APPROVED).cloned().collect();
         Ok(WireMessage::HostHandoff {
             new_host_id,
             room: RoomStateWire::from(room),

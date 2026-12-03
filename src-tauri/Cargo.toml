@@ -1,6 +1,6 @@
 [package]
 name = "oxitune"
-version = "0.4.1"
+version = "0.5.0"
 description = "Oxitune - desktop client for YouTube Music, powered by Tauri v2"
 authors = ["7moons"]
 license = "GPL-3.0-only"
@@ -24,7 +24,9 @@ serde_json = "1.0"
 tokio = { version = "1.38", features = ["full"] }
 parking_lot = "0.12"
 souvlaki = "0.7"
-reqwest = { version = "0.12", features = ["json"] }
+# TLS comes only from src/crypto/tls.rs: no default-tls (OpenSSL/SChannel),
+# no bundled roots.
+reqwest = { version = "0.12", default-features = false, features = ["json", "charset", "http2", "macos-system-configuration", "rustls-tls-manual-roots-no-provider"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 dirs = "5.0"
 url = "2.5"
@@ -45,10 +47,13 @@ tauri-plugin-log = "2"
 # Settings: open the logs folder, pick files for settings backup.
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
-rustls = { version = "0.23", features = ["ring"] }
-# Listen Together end-to-end encryption (src/sync_crypto.rs). Both were
-# already in the tree via rustls and tauri.
-ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
+rustls-platform-verifier = "0.7"
+# Cryptography, used only inside src/crypto/. aws-lc-rs: AES-GCM, HKDF,
+# SHA-2, ML-DSA-87 (and TLS). fips205: SLH-DSA verification (pure Rust).
+aws-lc-rs = "1.18"
+fips205 = { version = "0.5", default-features = false, features = ["slh-dsa-sha2-256s"] }
+zeroize = "1"
 base64 = "0.22"
 # Phone remote server (src/remote_server.rs): routing, WebSocket, request
 # limits, and the phone app embedded from dist-remote/.

@@ -1,9 +1,11 @@
 # Publishes GitHub Pages: the Discord "Listen along" landing page (pages/)
 # and the in-app updater's files. It mirrors the newest *published* release
 # (drafts and pre-releases are skipped) to /updates/, with a latest.json
-# pointing at those copies. The app
-# checks every download against the minisign signature in latest.json, made
-# with the key built into it, so Pages is only a mirror, never trusted.
+# pointing at those copies. The app checks every download against both
+# signatures in latest.json with the keys built into it, so Pages is only a
+# mirror, never trusted. A release built with a post-quantum key is checked
+# here too and not deployed if either signature is missing or wrong; the
+# weekly run fails when that signed information nears its expiry.
 # Room codes only ever appear after '#' in the join page's URL, so they never
 # reach Pages.
 name: pages
@@ -16,6 +18,8 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+  schedule:
+    - cron: '17 6 * * 1'
 
 permissions:
   contents: read
@@ -60,6 +64,23 @@ jobs:
           for f in $files; do
             gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern "$f" --dir "$out"
           done
+          # The keys are the ones the released app was built with.
+          gh api -H 'Accept: application/vnd.github.raw' \
+            "repos/${GITHUB_REPOSITORY}/contents/src-tauri/src/crypto/software.rs?ref=$tag" > "$tmp/software.rs" 2> "$tmp/err" ||
+            { grep -q "HTTP 404" "$tmp/err" || { cat "$tmp/err"; exit 1; }; }
+          gh api -H 'Accept: application/vnd.github.raw' \
+            "repos/${GITHUB_REPOSITORY}/contents/src-tauri/tauri.conf.json?ref=$tag" > "$tmp/tauri.conf.json"
+          if grep -q '^pub const UPDATE_PQ_KEYS' "$tmp/software.rs"; then
+            # OpenSSL 3.5+ has SLH-DSA; the runner's doesn't.
+            min_days=0
+            [ "${GITHUB_EVENT_NAME}" != schedule ] || min_days=30
+            docker run --rm -v "$PWD:/src:ro" -v "$tmp:/in:ro" -v "$PWD/$out:/files:ro" \
+              -v "$PWD/site/updates/latest.json:/latest.json:ro" \
+              alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f sh -euc "apk add -q bash coreutils jq minisign openssl
+                bash /src/scripts/pq-sign.sh verify /latest.json /files /in/software.rs /in/tauri.conf.json $min_days"
+          else
+            echo "::warning::$tag predates post-quantum release signatures; mirrored unchecked."
+          fi
           echo "Mirrored $tag:"; ls -la "$out"; cat site/updates/latest.json
       - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
         with:

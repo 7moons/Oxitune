@@ -229,7 +229,8 @@ consequences plugin users and authors should know:
   API to the rest of Oxitune, but that's hygiene, not a sandbox.
 - Registries: Oxitune has the official one built in (its key is compiled in;
   the user can remove it) and the user can add others. A registry's
-  `index.json` must be signed (minisign, Ed25519) by that registry's key; each archive
+  `index.json` must be signed by that registry's keys (minisign, and
+  SLH-DSA-SHA2-256s, see [Registries](#registries)); each archive
   must match the SHA-256 in that signed index, and the manifest inside
   must match its index entry (id, version, permissions). Archives are
   unpacked into a staging folder with no absolute paths, `..`, links or
@@ -246,6 +247,25 @@ A registry is a static site with:
   "version", "apiVersion", "description", "author", "permissions", "url",
   "sha256" } ] }`, `url` being the plugin's `.tar.gz` (https).
 - `index.json.minisig`: `minisign -S -m index.json` with the registry key.
+- Post-quantum: `index.json.slhdsa`, made with
+  `scripts/pq-sign.sh registry <key.pem> index.json` (SLH-DSA-SHA2-256s). The
+  index then needs a `sequence` number that grows with every publication and an
+  `expires` time (Unix seconds); an older or expired index is refused.
+  Publish the key on the same line as the minisign key, separated by a space:
+  `RW... slh-dsa-sha2-256s:...`. Users who add the registry with both keys
+  require both signatures. The official registry installs nothing unless both
+  signatures verify.
+- A registry added with a minisign key alone is **blocked** until the user
+  explicitly allows classical-only signatures for it (Settings → Plugins →
+  Registries, which also shows each registry's protection). The exception is
+  per registry and is dropped once a post-quantum key is added.
+- The keys of an added registry are pinned: adding the same address again can't
+  change the minisign key or drop a post-quantum key. To rotate, add the new
+  `slh-dsa-sha2-256s:` key next to the old one (users re-add the registry with
+  the longer line) and sign with the old key until they have. To replace the
+  minisign key, users remove the registry and add it again.
+- `sequence` is remembered per registry, also after it is removed.
+- A registry can't replace an installed plugin with a lower version.
 
 [7moons/oxitune-plugins](https://github.com/7moons/oxitune-plugins) is a complete registry
 repository: plugins, the index builder, and a GitHub Actions workflow that

@@ -96,6 +96,13 @@ pub struct AppConfig {
     /// then it opens on every launch.
     #[serde(default)]
     pub onboarding_done: bool,
+    /// Opt-in daily event with version and system (`telemetry.rs`).
+    #[serde(default)]
+    pub telemetry_enabled: bool,
+    /// The version whose "What's new" was shown (or that was installed
+    /// fresh); set by the app, not by Settings.
+    #[serde(default)]
+    pub last_seen_version: String,
 }
 
 fn default_true() -> bool {
@@ -221,6 +228,8 @@ impl Default for AppConfig {
             equalizer_device_profiles: BTreeMap::new(),
             shortcuts: crate::shortcuts::default_shortcuts(),
             onboarding_done: false,
+            telemetry_enabled: false,
+            last_seen_version: String::new(),
         }
     }
 }
