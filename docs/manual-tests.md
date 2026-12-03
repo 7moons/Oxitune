@@ -106,6 +106,49 @@ display, null audio sink, two 95 s runs each, old and new alternated):
 jumped to about 1 s for several seconds with both controllers. This does not
 replace a run on two machines with sound.
 
-**Not verified:** everything under "Windows"; two physical machines (LAN
-through real firewalls, sound, drift); a real 0.4.x build against 0.5.0; an
-actual in-app update from an installed build (needs the production keys).
+### Windows 11, one machine (2026-12-03)
+
+Checkout of 0.5.0 before release: `bun test` (374 passed), typecheck,
+`cargo test --locked` (411 passed), clippy with `-D warnings`, `cargo deny`
+and `bun audit` passed. The ignored live TLS and broker tests passed.
+`load_full_room_over_lan` ran on the real network interface: 15 guests joined,
+the 17th member was refused, mean fan-out 16 ms, worst 31 ms.
+
+Then up to three debug builds of the app on a desktop that was never shown,
+with separate profiles, **audio muted** (`--mute-audio`) and YouTube Music not
+signed in. The build was changed for the run: its own data folder, no single
+instance, tray, autostart or global shortcuts. Driven through DevTools.
+
+| Check | Result |
+|-------|--------|
+| Whole 56-character code visible, **Copy** passes all of it to the clipboard API | passed |
+| Join by code over the LAN | passed |
+| Identity unchanged after a restart, approved member not asked again | passed |
+| Old-length code | refused as from an older version |
+| Approval: reject, then approve | passed |
+| Remove a member, who then tries to rejoin | refused as banned |
+| 20 songs queued by the guest | queue matched |
+| Play, pause, seek, next song | followed |
+| Hand over the host role; play and pause with the page's button on the new host | passed |
+| Kill the host process | the remaining member took over |
+| Drift over 100 s | median 2 ms, max 7 ms |
+| Drift after a seek, and after a hand-over | about 12 to 25 ms |
+| Guest pushed 0.6 s ahead | back within 80 ms in about 6 s |
+| Official plugin install and update check without production keys | refused |
+| Phone remote warning, then Cancel | stays off |
+| Adding a registry with a minisign key only | asks first |
+
+Drift here is between two players on one machine and one network, without an
+audio device in the loop.
+
+**Found, not from this release:** one profile got a new YouTube Music player bar
+(`ytmusic-wiz-player-controls`, no `ytmusic-player-bar`), another the old one.
+On the new bar the selectors for next, previous, like, dislike, shuffle, repeat,
+the progress bar and the volume slider match nothing. Check which bar you got
+before judging those controls.
+
+**Not verified:** an installed build; opening `oxitune://` links on Windows; an
+update with a wrong `release_signature`; installing a plugin with production
+keys; a 0.4.x registry shown as blocked; two physical machines (LAN through real
+firewalls, sound, drift); a real 0.4.x build against 0.5.0; an actual in-app
+update from an installed build (needs the production keys).
