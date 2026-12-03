@@ -1,5 +1,6 @@
 import { setPlayerVolumePercent } from './playerVolume';
 import { takeRoomNext } from './syncRole';
+import * as bar from './playerBar';
 
 /** The subset of YouTube's player API (`#movie_player`) Oxitune calls. */
 export type MoviePlayer = HTMLElement & {
@@ -9,6 +10,8 @@ export type MoviePlayer = HTMLElement & {
   seekTo?: (seconds: number, allowSeekAhead?: boolean) => void;
   playVideo?: () => void;
   pauseVideo?: () => void;
+  nextVideo?: () => void;
+  previousVideo?: () => void;
   /** -1 unstarted, 0 ended, 1 playing, 2 paused, 3 buffering, 5 cued. */
   getPlayerState?: () => number;
   getPlayerResponse?: () =>
@@ -27,7 +30,7 @@ export class PlayerBridge {
   }
 
   static getPlayerBar(): HTMLElement | null {
-    return document.querySelector('ytmusic-player-bar');
+    return document.querySelector(bar.PLAYER_BAR);
   }
 
   /** Play and pause go to the player, as YTM's own space key does, not to
@@ -36,7 +39,7 @@ export class PlayerBridge {
   static playPause(): void {
     const video = this.getVideo();
     if (!video) {
-      document.querySelector<HTMLElement>('ytmusic-player-bar #play-pause-button')?.click();
+      document.querySelector<HTMLElement>(bar.PLAY_PAUSE_BUTTON)?.click();
     } else if (video.paused) {
       this.play();
     } else {
@@ -69,21 +72,18 @@ export class PlayerBridge {
 
   /** YTM's own next button, whatever a room says. */
   static nextInYtm(): void {
-    const nextBtn = document.querySelector<HTMLElement>(
-      'ytmusic-player-bar .next-button, #player-bar-background .next-button, .next-button'
-    );
-    if (nextBtn) {
-      nextBtn.click();
-    }
+    this.pressOrCall(bar.NEXT_BUTTON, 'nextVideo');
   }
 
   static previous(): void {
-    const prevBtn = document.querySelector<HTMLElement>(
-      'ytmusic-player-bar .previous-button, #player-bar-background .previous-button, .previous-button'
-    );
-    if (prevBtn) {
-      prevBtn.click();
-    }
+    this.pressOrCall(bar.PREVIOUS_BUTTON, 'previousVideo');
+  }
+
+  /** The bar's button, or the player itself while no bar is rendered. */
+  private static pressOrCall(button: string, method: 'nextVideo' | 'previousVideo'): void {
+    const el = document.querySelector<HTMLElement>(button);
+    if (el) el.click();
+    else this.getMoviePlayer()?.[method]?.();
   }
 
   /** YTM's player (`#movie_player`); only the calls typed here are used. */
@@ -119,61 +119,57 @@ export class PlayerBridge {
   }
 
   static toggleLike(): void {
-    // `#button-shape-like` works in every UI language; the aria-label
-    // fallback only matched English.
-    const likeBtn = document.querySelector<HTMLElement>(
-      'ytmusic-player-bar ytmusic-like-button-renderer #button-shape-like button, ytmusic-player-bar #like-button-renderer #button[aria-label*="Like"], ytmusic-like-button-renderer #button[aria-label*="Like"]'
-    );
-    if (likeBtn) {
-      likeBtn.click();
-    }
+    document.querySelector<HTMLElement>(bar.LIKE_BUTTON)?.click();
   }
 
   static toggleDislike(): void {
-    const dislikeBtn = document.querySelector<HTMLElement>(
-      'ytmusic-player-bar ytmusic-like-button-renderer #button-shape-dislike button, ytmusic-player-bar #like-button-renderer #button[aria-label*="Dislike"], ytmusic-like-button-renderer #button[aria-label*="Dislike"]'
-    );
-    if (dislikeBtn) {
-      dislikeBtn.click();
-    }
+    document.querySelector<HTMLElement>(bar.DISLIKE_BUTTON)?.click();
   }
 
-  /** YTM's own like state for the playing song (`like-status` on the
-   * player bar's like renderer; read only). */
+  /** YTM's own like state for the playing song (read only): `like-status`
+   * on the old bar's like renderer, the pressed button on the new bar. */
   static getLikeStatus(): 'like' | 'dislike' | 'none' {
     const status = document
       .querySelector('ytmusic-player-bar ytmusic-like-button-renderer')
       ?.getAttribute('like-status');
-    return status === 'LIKE' ? 'like' : status === 'DISLIKE' ? 'dislike' : 'none';
+    const pressed = (button: string) => document.querySelector(button)?.getAttribute('aria-pressed') === 'true';
+    if (status === 'LIKE' || (!status && pressed(bar.LIKE_BUTTON))) return 'like';
+    if (status === 'DISLIKE' || (!status && pressed(bar.DISLIKE_BUTTON))) return 'dislike';
+    return 'none';
   }
 
   static getRepeatMode(): 'none' | 'all' | 'one' {
-    const mode = document.querySelector('ytmusic-player-bar')?.getAttribute('repeat-mode');
+    const mode = bar.repeatModeOfPage();
     return mode === 'ALL' ? 'all' : mode === 'ONE' ? 'one' : 'none';
   }
 
   static isShuffleOn(): boolean {
-    return document.querySelector('ytmusic-player-bar')?.hasAttribute('shuffle-on') ?? false;
+    const old = document.querySelector('ytmusic-player-bar');
+    if (old) return old.hasAttribute('shuffle-on');
+    return document.querySelector(bar.SHUFFLE_BUTTON)?.getAttribute('aria-pressed') === 'true';
   }
 
   static toggleShuffle(): void {
-    document.querySelector<HTMLElement>('ytmusic-player-bar .shuffle, ytmusic-player-bar #shuffle-button')?.click();
+    document.querySelector<HTMLElement>(bar.SHUFFLE_BUTTON)?.click();
   }
 
   /** Off → all → one → off, like YTM's own button. */
   static cycleRepeat(): void {
-    document.querySelector<HTMLElement>('ytmusic-player-bar .repeat, ytmusic-player-bar #repeat-button')?.click();
+    document.querySelector<HTMLElement>(bar.REPEAT_BUTTON)?.click();
   }
 
   static toggleMute(): void {
-    const volumeBtn = document.querySelector<HTMLElement>('ytmusic-player-bar #volume-slider');
+    // The new bar's button mutes player and video together.
+    const miniplayerMute = document.querySelector<HTMLElement>(bar.MINIPLAYER_MUTE_BUTTON);
+    if (miniplayerMute) {
+      miniplayerMute.click();
+      return;
+    }
+    const slider = document.querySelector<HTMLElement>('ytmusic-player-bar #volume-slider');
     const video = this.getVideo();
     if (video) {
       video.muted = !video.muted;
     }
-    if (volumeBtn) {
-      const muteBtn = volumeBtn.parentElement?.querySelector<HTMLElement>('paper-icon-button, #button');
-      if (muteBtn) muteBtn.click();
-    }
+    slider?.parentElement?.querySelector<HTMLElement>('paper-icon-button, #button')?.click();
   }
 }

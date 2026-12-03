@@ -1,5 +1,6 @@
 import { TrackInfo } from '../plugins/types';
 import { pageLog } from './diagLog';
+import * as bar from './playerBar';
 
 export function parseTimeStrToSecs(timeStr: string): number {
   const parts = timeStr.trim().split(':').map((p) => parseInt(p, 10));
@@ -249,7 +250,7 @@ export class PlayerObserver {
    * soon as that appears. */
   private syncMutationTarget(): void {
     if (!this.mutationObserver) return;
-    const target = document.querySelector('ytmusic-player-bar') || document.body;
+    const target = document.querySelector(bar.PLAYER_BAR) || document.body;
     if (!target || target === this.observedTarget) return;
     this.mutationObserver.disconnect();
     this.mutationObserver.observe(target, { childList: true, subtree: true, characterData: true });
@@ -312,16 +313,12 @@ export class PlayerObserver {
 
     // Priority 2: DOM fallback
     if (!title) {
-      const titleEl = document.querySelector<HTMLElement>(
-        'ytmusic-player-bar .title, yt-formatted-string.title, .ytmusic-player-bar.title'
-      );
+      const titleEl = document.querySelector<HTMLElement>(bar.TITLE);
       if (titleEl) title = titleEl.textContent?.trim() || '';
     }
 
     if (!artist) {
-      const bylineEl = document.querySelector<HTMLElement>(
-        'ytmusic-player-bar .byline, yt-formatted-string.byline, .ytmusic-player-bar.subtitle'
-      );
+      const bylineEl = document.querySelector<HTMLElement>(bar.BYLINE);
       if (bylineEl) {
         const text = bylineEl.textContent?.trim() || '';
         const parts = text.split('•').map((s) => s.trim());
@@ -331,9 +328,7 @@ export class PlayerObserver {
     }
 
     if (!coverUrl) {
-      const imgEl = document.querySelector<HTMLImageElement>(
-        'ytmusic-player-bar .image, ytmusic-player-bar img#img, .thumbnail-image-wrapper img'
-      );
+      const imgEl = document.querySelector<HTMLImageElement>(bar.ARTWORK);
       if (imgEl && imgEl.src) coverUrl = imgEl.src;
     }
 
@@ -431,9 +426,7 @@ export class PlayerObserver {
     }
 
     // Source C: Player Bar DOM time-info (e.g. "0:15 / 3:45")
-    const timeInfoEl = document.querySelector<HTMLElement>(
-      'ytmusic-player-bar .time-info, ytmusic-player-bar #time-info, .ytmusic-player-bar.time-info'
-    );
+    const timeInfoEl = document.querySelector<HTMLElement>(bar.TIME_INFO);
     if (timeInfoEl && timeInfoEl.textContent) {
       const parts = timeInfoEl.textContent.split('/').map((s) => s.trim());
       if (parts.length === 2) {
@@ -446,10 +439,10 @@ export class PlayerObserver {
       }
     }
 
-    // Source D: Slider aria-valuemax
+    // Source D: the progress bar’s maximum
     if (!durationSecs) {
-      const slider = document.querySelector('ytmusic-player-bar #progress-bar, #progress-bar');
-      const maxAttr = slider?.getAttribute('aria-valuemax');
+      const slider = document.querySelector(bar.PROGRESS_BAR);
+      const maxAttr = slider?.getAttribute('aria-valuemax') ?? slider?.getAttribute('max');
       if (maxAttr) {
         const val = parseInt(maxAttr, 10);
         if (!isNaN(val) && val > 0) {

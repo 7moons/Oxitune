@@ -1,6 +1,7 @@
 import { OxitunePlugin, PluginContext, TrackInfo, PluginManifest } from '../types';
 import manifest from './manifest.json';
 import { PlayerBridge } from '../../preload/bridge';
+import { NEXT_BUTTON, PLAY_PAUSE_BUTTON, PREVIOUS_BUTTON } from '../../preload/playerBar';
 import { setSyncStatus } from '../../preload/ui/navMenu';
 import { showReaction, showToast } from '../../preload/ui/kit';
 import { t } from '../../preload/ui/i18n';
@@ -344,10 +345,19 @@ export function controlForCommand(command: string, localPaused: boolean): SyncCo
 
 /** The player-bar buttons a guest's clicks are redirected from. */
 const CONTROL_BUTTONS: [selector: string, command: string][] = [
-  ['ytmusic-player-bar .next-button', 'next'],
-  ['ytmusic-player-bar .previous-button', 'previous'],
-  ['ytmusic-player-bar #play-pause-button', 'play_pause']
+  [NEXT_BUTTON, 'next'],
+  [PREVIOUS_BUTTON, 'previous'],
+  [PLAY_PAUSE_BUTTON, 'play_pause']
 ];
+
+/** The command of the transport button a click on `target` lands in, if any. */
+export function guestControlFor(target: Element): string | null {
+  return CONTROL_BUTTONS.find(([selector]) => target.closest(selector))?.[1] ?? null;
+}
+
+export function isNextButton(target: Element): boolean {
+  return !!target.closest(NEXT_BUTTON);
+}
 
 function currentVideoId(): string | null {
   return new URLSearchParams(window.location.search).get('v');
@@ -1082,7 +1092,7 @@ export const SyncRoomPlugin: OxitunePlugin = {
       // songs; YTM's handler would take its local up-next instead.
       if (
         controller.isRoomHost() &&
-        target.closest('ytmusic-player-bar .next-button') &&
+        isNextButton(target) &&
         controller.playNextFromQueue(lastRoom?.queue?.length ?? 0, ctx.invoke)
       ) {
         e.preventDefault();
@@ -1091,10 +1101,10 @@ export const SyncRoomPlugin: OxitunePlugin = {
       }
       // A guest's own clicks on next/previous/play-pause go to the host.
       if (!controller.isGuest()) return;
-      const hit = CONTROL_BUTTONS.find(([selector]) => target.closest(selector));
+      const hit = guestControlFor(target);
       if (!hit) return;
       const video = ctx.getVideoElement();
-      const action = controlForCommand(hit[1], video ? video.paused : true);
+      const action = controlForCommand(hit, video ? video.paused : true);
       if (!action) return;
       e.preventDefault();
       e.stopImmediatePropagation();

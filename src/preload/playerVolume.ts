@@ -8,9 +8,12 @@
  *
  * So changes go through the slider the way a drag does: set its value and
  * fire `change`, which YTM's `onVolumeChange` turns into the player volume
- * and its stored value. The player API is only a fallback while the player
- * bar isn't rendered.
+ * and its stored value. The new bar's slider is a range input that sets the
+ * player on `input`, so it gets that first. The player API is only a fallback
+ * while no player bar is rendered.
  */
+
+import { VOLUME_SLIDER } from './playerBar';
 
 /** Volume controls exposed by YouTube's player at #movie_player. */
 type MoviePlayerVolume = HTMLElement & {
@@ -31,7 +34,7 @@ function getSlider(selector: string): VolumeSlider | null {
   return slider && 'value' in slider ? slider : null;
 }
 
-const playerBarSlider = () => getSlider('ytmusic-player-bar #volume-slider');
+const playerBarSlider = () => getSlider(VOLUME_SLIDER);
 
 function clampPercent(percent: number): number {
   return Math.max(0, Math.min(100, Math.round(percent)));
@@ -59,6 +62,7 @@ export function isPlayerMuted(video: HTMLVideoElement): boolean {
 
 function applySlider(slider: VolumeSlider, percent: number): void {
   setSliderValue(slider, percent);
+  if (slider.tagName === 'INPUT') slider.dispatchEvent(new CustomEvent('input', { bubbles: true, composed: true }));
   // What a finished drag fires; YTM sets the player (and unmutes) from it.
   slider.dispatchEvent(new CustomEvent('change', { bubbles: true, composed: true }));
   const expanded = getSlider('#expand-volume-slider');

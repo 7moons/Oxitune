@@ -45,6 +45,14 @@ const PROTECT_ARTWORK = `
   }
 `;
 
+/** The new player bar paints its progress with a gradient of these two. */
+const miniplayerProgress = (color: string) => `
+  ytmusic-miniplayer .ytMusicMiniPlayerProgressBar {
+    --yt-sys-color-baseline--static-brand-red: ${color} !important;
+    --yt-sys-color-baseline--static-magenta: ${color} !important;
+  }
+`;
+
 const ACCENT = 'var(--oxitune-accent, #e8b06b)';
 const ACCENT_HOVER = 'color-mix(in srgb, var(--oxitune-accent, #e8b06b) 100%, white 18%)';
 
@@ -93,7 +101,7 @@ export const AMBIENT_THEME_CSS = `
   /* The chrome users look at constantly — nav bar, player bar, sidebar —
      goes translucent glass instead of a flat opaque box, so the ambient
      wash actually shows through it instead of stopping at its edges. */
-  ytmusic-nav-bar, ytmusic-player-bar {
+  ytmusic-nav-bar, ytmusic-player-bar, ytmusic-miniplayer {
     background: color-mix(in srgb, #0c0a10 62%, transparent) !important;
     backdrop-filter: blur(20px) saturate(160%) !important;
     -webkit-backdrop-filter: blur(20px) saturate(160%) !important;
@@ -116,6 +124,7 @@ export const AMBIENT_THEME_CSS = `
   tp-yt-paper-slider #primaryProgress.tp-yt-paper-slider {
     background-color: ${ACCENT} !important;
   }
+  ${miniplayerProgress(ACCENT)}
   ${PROTECT_ARTWORK}
 `;
 
@@ -144,7 +153,7 @@ export const BASE_THEME_CSS = `
   html, body {
     background-color: #0d0c11 !important;
   }
-  ytmusic-nav-bar, ytmusic-player-bar, ytmusic-player-page {
+  ytmusic-nav-bar, ytmusic-player-bar, ytmusic-miniplayer, ytmusic-player-page {
     background: #141319 !important;
     border-color: #242229 !important;
   }
@@ -155,5 +164,6 @@ export const BASE_THEME_CSS = `
   tp-yt-paper-slider #primaryProgress.tp-yt-paper-slider {
     background-color: #e8b06b !important;
   }
+  ${miniplayerProgress('#e8b06b')}
   ${PROTECT_ARTWORK}
 `;
