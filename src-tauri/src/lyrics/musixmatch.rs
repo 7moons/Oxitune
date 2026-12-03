@@ -29,7 +29,7 @@ pub struct Musixmatch {
 
 impl Musixmatch {
     pub fn new(tokens: Arc<TokenCache>) -> Self {
-        let http = reqwest::Client::builder()
+        let http = crate::crypto::tls::http(crate::crypto::tls::Policy::ClassicalException)
             .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Musixmatch/0.19.4 Chrome/58.0.3029.110 Electron/1.7.6 Safari/537.36")
             .timeout(Duration::from_secs(6))
             .build()

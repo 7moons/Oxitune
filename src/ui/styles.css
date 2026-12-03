@@ -1015,9 +1015,9 @@ button {
   gap: 4px;
 }
 .room-code {
-  /* 31 characters since sync protocol 3; wraps rather than overflowing. */
-  font: 500 18px/28px var(--font-mono);
-  letter-spacing: 1px;
+  /* 56 characters since sync protocol 4; wraps rather than overflowing. */
+  font: 500 14px/22px var(--font-mono);
+  letter-spacing: 0.5px;
   word-break: break-all;
   user-select: text;
 }

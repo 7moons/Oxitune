@@ -669,7 +669,7 @@ struct OEmbed {
 /// the shared queue shows names instead of ids. Best effort: `None` when
 /// offline or the video is private.
 async fn fetch_video_title(video_id: &str) -> Option<(String, String)> {
-    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(5)).build().ok()?;
+    let client = crate::crypto::tls::http(crate::crypto::tls::Policy::PqRequired).timeout(std::time::Duration::from_secs(5)).build().ok()?;
     let info: OEmbed = client
         .get("https://www.youtube.com/oembed")
         .query(&[("url", format!("https://www.youtube.com/watch?v={video_id}").as_str()), ("format", "json")])

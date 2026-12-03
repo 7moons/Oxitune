@@ -5,6 +5,7 @@ pub mod bridge;
 pub mod commands;
 pub mod config;
 pub mod connectivity;
+pub mod crypto;
 pub mod crash;
 pub mod discord_rpc;
 pub mod fullscreen;
@@ -63,21 +64,15 @@ pub struct AppState {
     pub lyrics: lyrics::LyricsState,
 }
 
-/// Installs the process-wide rustls crypto provider exactly once.
-///
-/// Pulling in `tauri-plugin-updater` (via `rustls-platform-verifier`) put both
-/// the `ring` and `aws_lc_rs` cargo features of `rustls` in play at once
-/// (Cargo unifies features across the whole dependency graph, and rumqttc's
-/// TLS stack and the updater's each want a different one) — with neither a
-/// clear majority, rustls refuses to auto-select a default provider the
-/// moment anything (room sync, p2p sync, the updater) opens a TLS
-/// connection, and panics instead. Call this before any such connection is
-/// made; `#[ctor]` below does that for `cargo test`, and `run()` does it for
-/// the real app.
+/// Installs the process-wide rustls crypto provider exactly once: aws-lc-rs,
+/// which offers the X25519MLKEM768 hybrid first. Oxitune's own connections
+/// carry an explicit policy (`crypto/tls.rs`); this covers the rest of the
+/// process, and without it rustls panics when more than one provider is
+/// compiled in.
 pub fn ensure_crypto_provider() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
 }
 
@@ -159,7 +154,7 @@ pub fn run() {
         config_manager
             .config_path()
             .parent()
-            .map(|dir| sync_crypto::Identity::load_or_create(&dir.join("sync_identity")))
+            .map(|dir| sync_crypto::Identity::load_or_create(&dir.join(sync_crypto::IDENTITY_FILE)))
             .unwrap_or_else(sync_crypto::Identity::generate),
     );
 

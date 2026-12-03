@@ -44,10 +44,9 @@ use tokio::time::Instant;
 const DISCOVERY_UDP_PORT: u16 = 47863;
 const DISCOVERY_TIMEOUT: Duration = Duration::from_millis(2500);
 const BEACON_INTERVAL: Duration = Duration::from_secs(2);
-/// Biggest beacon datagram a guest reads. A signed, sealed beacon is ~550
-/// bytes (its length varies with the sender's counters); anything larger is
-/// not ours.
-const MAX_BEACON_BYTES: usize = 1400;
+/// Biggest beacon datagram a guest reads. An ML-DSA-87 signed, sealed beacon
+/// is ~10 KB (IP fragments it); anything larger is not ours.
+const MAX_BEACON_BYTES: usize = 16 * 1024;
 pub const MAX_MEMBERS: usize = 16;
 const JOIN_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a guest waits for the host to let it in (join approval).
@@ -58,12 +57,12 @@ const RECONNECT_RETRY: Duration = Duration::from_secs(2);
 /// Hard cap on a single wire-protocol line. Without this, a peer that never
 /// sends `\n` can grow `read_line`'s buffer without bound (memory exhaustion
 /// from one malformed/hostile LAN connection). Generous for our messages.
-const MAX_LINE_LEN: u64 = 64 * 1024;
+const MAX_LINE_LEN: u64 = 96 * 1024;
 
 /// Sent in every `Join`; the host turns away guests below it with
-/// `RejectReason::Outdated`. 3: 130-bit codes, HKDF, every message signed
-/// by the sender's install key, replay protection (`sync_crypto.rs`).
-pub(crate) const PROTOCOL_VERSION: u32 = 3;
+/// `RejectReason::Outdated`. 4: 260-bit codes, HKDF-SHA-384, every message
+/// signed with the sender's ML-DSA-87 install key (`sync_crypto.rs`).
+pub(crate) const PROTOCOL_VERSION: u32 = 4;
 /// Most LAN join handshakes the host runs at once.
 const MAX_PENDING_HANDSHAKES: usize = 32;
 const MAX_NICKNAME_CHARS: usize = 32;
@@ -676,7 +675,7 @@ pub struct SyncRoomManager {
     /// Whether rooms also use the internet (MQTT) transport. Only turned off
     /// by tests that must not depend on public brokers.
     internet_enabled: bool,
-    /// This install's signing key in rooms (`~/.oxitune/sync_identity`).
+    /// This install's signing key in rooms (`~/.oxitune/sync_identity_mldsa87`).
     identity: Arc<Identity>,
     host_book: Mutex<HostBook>,
 }
@@ -1923,7 +1922,7 @@ async fn discover_host_on_port(
         format!("Couldn't listen for the host on port {discovery_port}: another Oxitune may be searching already.")
     })?;
     let deadline = Instant::now() + timeout_budget;
-    let mut buf = [0u8; MAX_BEACON_BYTES];
+    let mut buf = vec![0u8; MAX_BEACON_BYTES];
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         let Ok(Ok((n, src))) = tokio::time::timeout(remaining, sock.recv_from(&mut buf)).await else {
@@ -2302,7 +2301,7 @@ mod tests {
     fn test_generate_room_code_format() {
         let code = generate_room_code();
         assert!(code.starts_with("OXI-"));
-        assert_eq!(code.len(), 30);
+        assert_eq!(code.len(), 56);
         assert!(code[4..].chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()));
         assert_ne!(generate_room_code(), code);
     }
@@ -2317,7 +2316,7 @@ mod tests {
         let json = serde_json::to_string(&msg).unwrap();
         match serde_json::from_str(&json).unwrap() {
             WireMessage::Join { user_id, nickname, protocol } => {
-                assert_eq!((user_id.as_str(), nickname.as_str(), protocol), ("user-1", "Alex", 3));
+                assert_eq!((user_id.as_str(), nickname.as_str(), protocol), ("user-1", "Alex", 4));
             }
             _ => panic!("wrong variant"),
         }
@@ -2395,7 +2394,7 @@ mod tests {
         let mut buf_reader = BufReader::new(reader);
         let write_task = tokio::spawn(async move {
             let chunk = vec![b'a'; 8192];
-            for _ in 0..16 {
+            for _ in 0..24 {
                 let _ = writer.write_all(&chunk).await;
             }
             tokio::time::sleep(Duration::from_millis(200)).await;

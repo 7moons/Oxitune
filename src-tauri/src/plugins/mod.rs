@@ -390,7 +390,7 @@ impl PluginManager {
         if parsed.scheme() != "https" || !plugin.manifest.hosts.contains(&host) {
             return Err("plugins.error.hostNotAllowed".into());
         }
-        let client = reqwest::Client::builder()
+        let client = crate::crypto::tls::http(crate::crypto::tls::Policy::ClassicalException)
             .timeout(std::time::Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -850,6 +850,7 @@ mod tests {
         let index = registry::verify_index(
             &std::fs::read(fixtures.join("index.json")).unwrap(),
             &std::fs::read_to_string(fixtures.join("index.json.minisig")).unwrap(),
+            None,
             &std::fs::read_to_string(fixtures.join("test.pub")).unwrap(),
         )
         .unwrap();

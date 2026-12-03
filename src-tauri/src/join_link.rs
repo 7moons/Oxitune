@@ -13,7 +13,7 @@ use tauri::{AppHandle, Emitter, Manager};
 /// Public landing page (GitHub Pages, `docs/join/index.html`).
 pub const INVITE_PAGE: &str = "https://7moons.github.io/Oxitune/join/";
 
-/// A current (protocol 3) room code; see `sync_crypto::parse_room_code`.
+/// A current (protocol 4) room code; see `sync_crypto::parse_room_code`.
 pub fn is_valid_room_code(code: &str) -> bool {
     crate::sync_crypto::parse_room_code(code).is_ok_and(|c| c == code)
 }
@@ -36,8 +36,8 @@ pub fn invite_url(code: &str) -> String {
 
 /// Discord party id for a room: stable per room, not the code itself.
 pub fn party_id(code: &str) -> String {
-    let digest = ring::digest::digest(&ring::digest::SHA256, format!("oxitune-party:{code}").as_bytes());
-    digest.as_ref()[..16].iter().map(|b| format!("{b:02x}")).collect()
+    let digest = crate::crypto::hash::sha384(&[b"oxitune-party:", code.as_bytes()]);
+    crate::crypto::hash::to_hex(&digest[..16])
 }
 
 /// What the host's Discord status adds while an invite is on.
@@ -104,7 +104,7 @@ pub fn handle_urls<'a>(app: &AppHandle, urls: impl IntoIterator<Item = &'a str>)
 mod tests {
     use super::*;
 
-    const C: &str = "OXI-ABCDEFGHJKLMNPQRSTUVWXYZ23";
+    const C: &str = "OXI-ABCDEFGHJKLMNPQRSTUVWXYZ23ABCDEFGHJKLMNPQRSTUVWXYZ23";
 
     #[test]
     fn test_parse_join_link_accepts_only_room_codes() {
@@ -115,7 +115,7 @@ mod tests {
         // Short codes aren't joinable.
         assert_eq!(parse_join_link("oxitune://join/OXI-ABCDEFGH23"), None);
         // I, O, 0 and 1 are never in a code.
-        assert_eq!(parse_join_link("oxitune://join/OXI-ABCDEFGHJKLMNPQRSTUVWXYI0"), None);
+        assert_eq!(parse_join_link("oxitune://join/OXI-ABCDEFGHJKLMNPQRSTUVWXYI0ABCDEFGHJKLMNPQRSTUVWXYZ23"), None);
         assert_eq!(parse_join_link(&format!("oxitune://join/{C}?x=1")), None);
         assert_eq!(parse_join_link(&format!("https://evil.example/join/{C}")), None);
         assert_eq!(parse_join_link("--flag"), None);
@@ -130,18 +130,18 @@ mod tests {
 
     #[test]
     fn test_invite_url_keeps_the_code_after_the_hash() {
-        let url = invite_url("OXI-ABCDEFGHJKLMNPQRSTUVWXYZ23");
+        let url = invite_url("OXI-ABCDEFGHJKLMNPQRSTUVWXYZ23ABCDEFGHJKLMNPQRSTUVWXYZ23");
         let (page, fragment) = url.split_once('#').unwrap();
         assert!(page.starts_with("https://"));
         assert!(!page.contains("OXI-"), "the code must never be in the part sent to the server");
-        assert_eq!(fragment, "OXI-ABCDEFGHJKLMNPQRSTUVWXYZ23");
+        assert_eq!(fragment, "OXI-ABCDEFGHJKLMNPQRSTUVWXYZ23ABCDEFGHJKLMNPQRSTUVWXYZ23");
     }
 
     #[test]
     fn test_party_id_is_stable_and_does_not_contain_the_code() {
-        let a = party_id("OXI-ABCDEFGHJKLMNPQRSTUVWXYZ23");
-        assert_eq!(a, party_id("OXI-ABCDEFGHJKLMNPQRSTUVWXYZ23"));
-        assert_ne!(a, party_id("OXI-ABCDEFGHJKLMNPQRSTUVWXYZ24"));
+        let a = party_id("OXI-ABCDEFGHJKLMNPQRSTUVWXYZ23ABCDEFGHJKLMNPQRSTUVWXYZ23");
+        assert_eq!(a, party_id("OXI-ABCDEFGHJKLMNPQRSTUVWXYZ23ABCDEFGHJKLMNPQRSTUVWXYZ23"));
+        assert_ne!(a, party_id("OXI-ABCDEFGHJKLMNPQRSTUVWXYZ24ABCDEFGHJKLMNPQRSTUVWXYZ23"));
         assert_eq!(a.len(), 32);
         assert!(!a.to_uppercase().contains("ABCDEFGHJKLMNPQRSTUVWXYZ23"));
     }
@@ -160,15 +160,15 @@ mod tests {
     #[test]
     fn test_invite_only_for_the_hosted_room_it_was_turned_on_for() {
         let s = InviteState::default();
-        assert_eq!(s.current(Some(&room("OXI-ABCDEFGHJKLMNPQRSTUVWXYZ23", true))), None);
+        assert_eq!(s.current(Some(&room("OXI-ABCDEFGHJKLMNPQRSTUVWXYZ23ABCDEFGHJKLMNPQRSTUVWXYZ23", true))), None);
 
-        s.set_published(Some("OXI-ABCDEFGHJKLMNPQRSTUVWXYZ23".into()));
-        let invite = s.current(Some(&room("OXI-ABCDEFGHJKLMNPQRSTUVWXYZ23", true))).unwrap();
-        assert_eq!(invite.url, invite_url("OXI-ABCDEFGHJKLMNPQRSTUVWXYZ23"));
+        s.set_published(Some("OXI-ABCDEFGHJKLMNPQRSTUVWXYZ23ABCDEFGHJKLMNPQRSTUVWXYZ23".into()));
+        let invite = s.current(Some(&room("OXI-ABCDEFGHJKLMNPQRSTUVWXYZ23ABCDEFGHJKLMNPQRSTUVWXYZ23", true))).unwrap();
+        assert_eq!(invite.url, invite_url("OXI-ABCDEFGHJKLMNPQRSTUVWXYZ23ABCDEFGHJKLMNPQRSTUVWXYZ23"));
         assert_eq!(invite.max_members, crate::sync_room::MAX_MEMBERS);
 
-        assert_eq!(s.current(Some(&room("OXI-ABCDEFGHJKLMNPQRSTUVWXYZ23", false))), None, "guests never publish");
-        assert_eq!(s.current(Some(&room("OXI-ZZZZZZZZZZZZZZZZZZZZZZZZZZ", true))), None, "a later room starts off");
+        assert_eq!(s.current(Some(&room("OXI-ABCDEFGHJKLMNPQRSTUVWXYZ23ABCDEFGHJKLMNPQRSTUVWXYZ23", false))), None, "guests never publish");
+        assert_eq!(s.current(Some(&room("OXI-ZZZZZZZZZZZZZZZZZZZZZZZZZZABCDEFGHJKLMNPQRSTUVWXYZ23", true))), None, "a later room starts off");
         assert_eq!(s.current(None), None);
     }
 }

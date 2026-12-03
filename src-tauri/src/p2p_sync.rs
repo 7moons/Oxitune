@@ -4,9 +4,9 @@
 //! beacon, so both connect out to public brokers and exchange the same
 //! `WireMessage`s as the LAN transport over per-room topics:
 //!
-//!   - `oxitune/v3/{TOPIC_ID}/host`: guests -> host
-//!   - `oxitune/v3/{TOPIC_ID}/broadcast`: host -> every guest
-//!   - `oxitune/v3/{TOPIC_ID}/guest/{USER_ID}`: host -> one guest
+//!   - `oxitune/v4/{TOPIC_ID}/host`: guests -> host
+//!   - `oxitune/v4/{TOPIC_ID}/broadcast`: host -> every guest
+//!   - `oxitune/v4/{TOPIC_ID}/guest/{USER_ID}`: host -> one guest
 //!
 //! `TOPIC_ID` is derived from the room code and every payload is sealed with
 //! the room key and signed by its sender (`sync_crypto.rs`), so the brokers
@@ -20,13 +20,14 @@
 //! and guest never end up on different brokers because one handshake was
 //! slower.
 
+use crate::crypto::tls;
 use crate::sync_crypto::{Opened, RoomCipher};
 use crate::sync_room::{
     generate_user_id, guest_ended, apply_host_message, host_state_trusted, GuestEnd, JoinDecision, JoinRequest, LeaveReason,
     RejectReason, RoomState, RoomStateWire, SyncEventSink, SyncRoomManager, WireMessage, APPROVAL_TIMEOUT,
     ERR_NOT_FOUND, PROTOCOL_VERSION,
 };
-use rumqttc::{AsyncClient, ConnectReturnCode, Event, EventLoop, MqttOptions, Packet, QoS, Transport};
+use rumqttc::{AsyncClient, ConnectReturnCode, Event, EventLoop, MqttOptions, Packet, QoS, TlsConfiguration, Transport};
 use serde::Serialize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -34,11 +35,13 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
+/// Every broker negotiates the X25519MLKEM768 hybrid; one that can't
+/// (broker.hivemq.com, 2026-12) is not listed.
+///
 /// TLS, never plaintext MQTT (1883). Each port is that broker's TLS listener
 /// with a publicly-trusted certificate: test.mosquitto.org's 8883 is signed
 /// by its own private CA, which rustls (rightly) rejects, so it's 8886 there.
 pub const PUBLIC_BROKERS: &[(&str, u16)] = &[
-    ("broker.hivemq.com", 8883),
     ("broker.emqx.io", 8883),
     ("test.mosquitto.org", 8886),
 ];
@@ -57,6 +60,7 @@ const BROKER_TIMEOUTS: BrokerTimeouts = BrokerTimeouts {
     connect: Duration::from_secs(6),
     join_window: Duration::from_secs(6),
 };
+const MAX_MQTT_PACKET: usize = 128 * 1024;
 const JOIN_RETRY_INTERVAL: Duration = Duration::from_millis(1000);
 /// How long a stopping peer keeps driving its MQTT event loop so its last
 /// publishes actually reach the broker before the task exits.
@@ -81,15 +85,15 @@ async fn flush_and_disconnect(client: &AsyncClient, eventloop: &mut EventLoop, p
 }
 
 pub(crate) fn room_topic_host(topic_id: &str) -> String {
-    format!("oxitune/v3/{topic_id}/host")
+    format!("oxitune/v4/{topic_id}/host")
 }
 
 pub(crate) fn room_topic_broadcast(topic_id: &str) -> String {
-    format!("oxitune/v3/{topic_id}/broadcast")
+    format!("oxitune/v4/{topic_id}/broadcast")
 }
 
 pub(crate) fn room_topic_guest(topic_id: &str, user_id: &str) -> String {
-    format!("oxitune/v3/{topic_id}/guest/{}", topic_safe(user_id))
+    format!("oxitune/v4/{topic_id}/guest/{}", topic_safe(user_id))
 }
 
 /// A user id as a topic level: no MQTT wildcards or separators, capped.
@@ -102,7 +106,12 @@ fn create_mqtt_client(prefix: &str, host: &str, port: u16) -> (AsyncClient, Even
     let mut mqttoptions = MqttOptions::new(client_id, host, port);
     mqttoptions.set_keep_alive(Duration::from_secs(15));
     mqttoptions.set_clean_session(true);
-    mqttoptions.set_transport(Transport::tls_with_default_config());
+    mqttoptions.set_transport(Transport::tls_with_config(TlsConfiguration::Rustls(Arc::new(tls::config(
+        tls::Policy::PqRequired,
+    )))));
+    // Signed messages are ~7 KB and a full room state more: above rumqttc's
+    // 10 KB default.
+    mqttoptions.set_max_packet_size(MAX_MQTT_PACKET, MAX_MQTT_PACKET);
     AsyncClient::new(mqttoptions, 64)
 }
 
@@ -691,6 +700,31 @@ mod tests {
         create_room, transfer_host, MemberRole, ReactionPayload, SyncControlRequest, SyncPlaybackState,
     };
 
+    /// Every listed broker accepts the PQ-only TLS policy and carries a
+    /// message well above a signed room state.
+    #[tokio::test]
+    #[ignore = "network"]
+    async fn live_brokers_carry_a_large_message_over_pq_tls() {
+        for &(host, port) in PUBLIC_BROKERS {
+            let (client, mut events) = connect_broker("oxi-test", host, port, Duration::from_secs(20)).await.expect(host);
+            let topic = format!("oxitune/v4/test-{}", crate::crypto::hash::to_hex(&crate::crypto::random::<16>()));
+            let payload = vec![7u8; 48 * 1024];
+            client.try_subscribe(&topic, QoS::AtLeastOnce).unwrap();
+            client.try_publish(&topic, QoS::AtLeastOnce, false, payload.clone()).unwrap();
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    if let Event::Incoming(Packet::Publish(p)) = events.poll().await.expect(host) {
+                        assert_eq!(p.payload.len(), payload.len());
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect(host);
+            println!("{host}:{port} ok");
+        }
+    }
+
     #[derive(Default)]
     struct RecordingSink {
         left: parking_lot::Mutex<Vec<LeaveReason>>,
@@ -797,12 +831,12 @@ mod tests {
         let code = crate::sync_crypto::generate_room_code();
         let cipher = crate::sync_crypto::test_cipher(&code);
         let id = cipher.topic_id();
-        assert_eq!(room_topic_host(id), format!("oxitune/v3/{id}/host"));
-        assert_eq!(room_topic_broadcast(id), format!("oxitune/v3/{id}/broadcast"));
-        assert_eq!(room_topic_guest(id, "user-1234"), format!("oxitune/v3/{id}/guest/user-1234"));
+        assert_eq!(room_topic_host(id), format!("oxitune/v4/{id}/host"));
+        assert_eq!(room_topic_broadcast(id), format!("oxitune/v4/{id}/broadcast"));
+        assert_eq!(room_topic_guest(id, "user-1234"), format!("oxitune/v4/{id}/guest/user-1234"));
         assert!(!room_topic_host(id).contains(&code[5..]));
         // A user id can't smuggle MQTT wildcards or extra levels into a topic.
-        assert_eq!(room_topic_guest(id, "a/#/+b"), format!("oxitune/v3/{id}/guest/ab"));
+        assert_eq!(room_topic_guest(id, "a/#/+b"), format!("oxitune/v4/{id}/guest/ab"));
     }
 
     #[test]

@@ -197,7 +197,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "network"]
     async fn test_live_lrclib() {
-        let found = Lrclib::new(reqwest::Client::new())
+        let found = Lrclib::new(crate::crypto::tls::http(crate::crypto::tls::Policy::PqRequired).build().unwrap())
             .search(&Query { title: "Take A Turn".into(), artist: "Paper Moths".into(), ..Default::default() })
             .await
             .unwrap();

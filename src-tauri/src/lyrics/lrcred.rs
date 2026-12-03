@@ -222,7 +222,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "network"]
     async fn test_live_lrcred() {
-        let http = reqwest::Client::builder().user_agent("Oxitune-tests").build().unwrap();
+        let http = crate::crypto::tls::http(crate::crypto::tls::Policy::PqRequired).user_agent("Oxitune-tests").build().unwrap();
         let q = Query { title: "Always Coming Back Around".into(), artist: "Rob Ashby".into(), duration: Some(213.0), ..Default::default() };
         let found = LrcRed::new(http).search(&q).await.unwrap();
         assert!(found.first().is_some_and(|l| l.synced.iter().any(|line| line.words.is_some())));

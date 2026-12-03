@@ -37,7 +37,7 @@ impl PageAlive {
 /// for every check: building one loads the TLS roots, which isn't free.
 pub async fn youtube_music_reachable() -> bool {
     static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
-    let Some(client) = CLIENT.get_or_init(|| reqwest::Client::builder().timeout(CHECK_TIMEOUT).build().ok()) else {
+    let Some(client) = CLIENT.get_or_init(|| crate::crypto::tls::http(crate::crypto::tls::Policy::PqRequired).timeout(CHECK_TIMEOUT).build().ok()) else {
         return false;
     };
     client.head("https://music.youtube.com/").send().await.is_ok()

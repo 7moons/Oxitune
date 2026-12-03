@@ -11,7 +11,7 @@ describe('Discord "Listen along" landing page', () => {
 
   test('accepts exactly the room-code alphabet the app generates', () => {
     expect(alphabet).toBeTruthy();
-    expect(length).toBe('26');
+    expect(length).toBe('52');
     expect(page).toContain(`/^OXI-[${alphabet}]{${length}}$/`);
   });
 

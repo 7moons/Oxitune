@@ -19,7 +19,7 @@ impl Default for Genius {
 
 impl Genius {
     pub fn new() -> Self {
-        let http = reqwest::Client::builder()
+        let http = crate::crypto::tls::http(crate::crypto::tls::Policy::ClassicalException)
             .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36")
             .timeout(Duration::from_secs(6))
             .build()
