@@ -7,6 +7,8 @@ export type MoviePlayer = HTMLElement & {
   getCurrentTime?: () => number;
   getDuration?: () => number;
   seekTo?: (seconds: number, allowSeekAhead?: boolean) => void;
+  playVideo?: () => void;
+  pauseVideo?: () => void;
   /** -1 unstarted, 0 ended, 1 playing, 2 paused, 3 buffering, 5 cued. */
   getPlayerState?: () => number;
   getPlayerResponse?: () =>
@@ -28,34 +30,34 @@ export class PlayerBridge {
     return document.querySelector('ytmusic-player-bar');
   }
 
+  /** Play and pause go to the player, as YTM's own space key does, not to
+   * its play button: after a Listen Together hand-over the button was seen
+   * not to resume while the space key did. */
   static playPause(): void {
-    const playBtn = document.querySelector<HTMLElement>('#play-pause-button, ytmusic-player-bar #play-pause-button');
-    if (playBtn) {
-      playBtn.click();
-      return;
-    }
     const video = this.getVideo();
-    if (video) {
-      if (video.paused) {
-        video.play();
-      } else {
-        video.pause();
-      }
+    if (!video) {
+      document.querySelector<HTMLElement>('ytmusic-player-bar #play-pause-button')?.click();
+    } else if (video.paused) {
+      this.play();
+    } else {
+      this.pause();
     }
   }
 
   static play(): void {
     const video = this.getVideo();
-    if (video && video.paused) {
-      this.playPause();
-    }
+    if (!video?.paused) return;
+    const player = this.getMoviePlayer();
+    if (player?.playVideo) player.playVideo();
+    else void video.play()?.catch((e: unknown) => console.warn('[Oxitune player] play failed:', e));
   }
 
   static pause(): void {
     const video = this.getVideo();
-    if (video && !video.paused) {
-      this.playPause();
-    }
+    if (!video || video.paused) return;
+    const player = this.getMoviePlayer();
+    if (player?.pauseVideo) player.pauseVideo();
+    else video.pause();
   }
 
   /** Next song: the room's shared queue when this page hosts one that has
