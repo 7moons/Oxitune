@@ -30,6 +30,7 @@ pub mod stats;
 pub mod sync_crypto;
 pub mod sync_room;
 pub mod thumbbar;
+pub mod telemetry;
 pub mod tray;
 pub mod updater;
 pub mod windows;
@@ -198,6 +199,7 @@ pub fn run() {
     let initial_shortcuts = initial_config.shortcuts.clone();
     let initial_autostart = initial_config.autostart;
     let onboarding_done = initial_config.onboarding_done;
+    let last_seen_version = initial_config.last_seen_version.clone();
     let autostart_launch = std::env::args().any(|a| a == AUTOSTART_ARG);
 
     tauri::Builder::default()
@@ -240,7 +242,7 @@ pub fn run() {
                 .with_state_flags(
                     tauri_plugin_window_state::StateFlags::all() - tauri_plugin_window_state::StateFlags::VISIBLE,
                 )
-                .with_denylist(&["settings", "local", "sync"])
+                .with_denylist(&["settings", "local", "sync", "stats", "whatsnew"])
                 .build(),
         )
         // Login item (Settings > System, off by default); such launches
@@ -425,6 +427,21 @@ pub fn run() {
                 tray::show_main_window(&handle);
             }
 
+            // After an update: what changed, once.
+            let version = handle.package_info().version.to_string();
+            if windows::whats_new_due(onboarding_done, &last_seen_version, &version, autostart_launch)
+                && windows::ensure(&handle, windows::WHATS_NEW, None).is_some()
+            {
+                windows::show(&handle, windows::WHATS_NEW);
+                let mut config = app_state_for_setup.config_manager.load();
+                config.last_seen_version = version.clone();
+                if let Err(e) = app_state_for_setup.config_manager.save(&config) {
+                    log::warn!("couldn't remember that What's new was shown: {e}");
+                }
+            }
+
+            telemetry::start(version, app_state_for_setup.clone());
+
             // Silent background update check, delayed so it never competes with
             // startup work for network/CPU. Surfaces a system notification when a
             // newer signed release is published; the user installs it from
@@ -523,6 +540,9 @@ pub fn run() {
             commands::open_logs_folder,
             commands::export_settings,
             commands::get_listening_stats,
+            commands::get_telemetry_preview,
+            commands::open_stats_window,
+            commands::open_whats_new_window,
             commands::clear_listening_stats,
             commands::export_listening_stats,
             commands::import_settings,

@@ -134,6 +134,7 @@ mod tests {
             "unison.betterlyrics.org",
             "translate.googleapis.com",
             "7moons.github.io",
+            "oxitune.7moons.dev",
         ];
         let mut failed = Vec::new();
         for host in required {

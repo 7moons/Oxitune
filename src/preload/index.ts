@@ -48,6 +48,7 @@ function setupNavMenu() {
     items: [
       { id: 'settings', iconPath: ICONS.tune, label: t().menuSettings, hint: 'Ctrl+,', onSelect: () => runAction('toggle_settings_window') },
       { id: 'local', iconPath: ICONS.folderMusic, label: t().menuLocal, onSelect: () => runAction('toggle_local_library_window') },
+      { id: 'stats', iconPath: ICONS.barChart, label: t().menuStats, onSelect: () => runAction('toggle_stats_window') },
       { id: 'sync', iconPath: ICONS.group, label: t().menuSync, onSelect: () => runAction('toggle_sync_window') },
       { id: 'remote', iconPath: ICONS.phone, label: t().menuRemote, onSelect: () => runAction('open_remote_pairing') },
       { id: 'mini', iconPath: ICONS.miniPlayer, label: t().menuMiniPlayer, onSelect: () => runAction('toggle_mini_player') }

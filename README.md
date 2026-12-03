@@ -105,7 +105,8 @@ To build it yourself, see [Development](#development).
 | | Discord | Rich Presence with the current song and an optional "Listen along" button |
 | | Everyday | Tray menu, configurable global shortcuts, notifications, scroll-wheel volume |
 | | Behaviour | Sleep inhibition while playing, pause on screen lock, resume the last song, optional autostart, no "Continue watching?" pauses |
-| | Listening stats | Time listened, plays, top songs and artists and the last 30 days, kept on your computer only; export or delete anytime |
+| | Listening stats | Time listened, plays, top songs and artists and the last 30 days, kept on your computer only; export or delete anytime; their own window |
+| | Usage data | Off by default. If you turn it on: version, system, processor type and interface language, at most once a day ([details](docs/telemetry.md)) |
 | | Robustness | Single instance, an offline screen that retries by itself, crash reports in the logs folder |
 | | First launch | A short welcome that sets up the essentials and says what goes online, then tips in YouTube Music; again anytime from Settings → About |
 | **Lyrics** | Sources | Local `.lrc` and tags, lrc.red, LRCLIB, YouTube Music, Genius; Unison, Musixmatch and NetEase optional |

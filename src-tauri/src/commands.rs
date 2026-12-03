@@ -67,6 +67,7 @@ pub fn save_config(app_handle: AppHandle, state: State<'_, Arc<AppState>>, confi
 /// (Settings left open) must not bring the welcome window back by saving.
 pub fn keep_onboarding_done(current: &AppConfig, mut next: AppConfig) -> AppConfig {
     next.onboarding_done |= current.onboarding_done;
+    next.last_seen_version = current.last_seen_version.clone();
     next
 }
 
@@ -79,6 +80,8 @@ pub fn finish_onboarding(app_handle: AppHandle, state: State<'_, Arc<AppState>>,
     let mut config = state.config_manager.load();
     if !config.onboarding_done {
         config.onboarding_done = true;
+        // A fresh install has nothing "new" to hear about.
+        config.last_seen_version = app_handle.package_info().version.to_string();
         state.config_manager.save(&config)?;
         let _ = app_handle.emit("config-updated", &config);
     }
@@ -198,6 +201,9 @@ pub fn merge_imported(current: &AppConfig, imported: AppConfig) -> ImportedSetti
         remote_bind: current.remote_bind.clone(),
         custom_css: current.custom_css.clone(),
         onboarding_done: current.onboarding_done,
+        // A file must not opt this computer in.
+        telemetry_enabled: current.telemetry_enabled,
+        last_seen_version: current.last_seen_version.clone(),
         ..imported
     };
     ImportedSettings { config, custom_css }
@@ -237,7 +243,25 @@ pub async fn export_settings(app_handle: AppHandle, state: State<'_, Arc<AppStat
     Ok(true)
 }
 
-/// Listening statistics for the Settings window: the top songs and artists
+/// What telemetry would send, for Settings to show before anyone agrees.
+#[derive(serde::Serialize)]
+pub struct TelemetryPreview {
+    pub configured: bool,
+    pub endpoint: &'static str,
+    pub payload: serde_json::Value,
+}
+
+#[tauri::command]
+pub fn get_telemetry_preview(app_handle: AppHandle) -> TelemetryPreview {
+    let report = crate::telemetry::Report::current(&app_handle.package_info().version.to_string());
+    TelemetryPreview {
+        configured: crate::telemetry::configured(),
+        endpoint: crate::telemetry::ENDPOINT,
+        payload: crate::telemetry::payload(crate::telemetry::WEBSITE_ID, &report),
+    }
+}
+
+/// Listening statistics for their window: the top songs and artists
 /// and the last 30 days.
 #[tauri::command]
 pub fn get_listening_stats(state: State<'_, Arc<AppState>>) -> crate::stats::Summary {
@@ -449,6 +473,25 @@ pub fn toggle_local_library_window(app_handle: AppHandle) -> Result<(), String> 
 
 pub fn toggle_sync_window(app_handle: AppHandle) -> Result<(), String> {
     crate::windows::toggle(&app_handle, "sync");
+    Ok(())
+}
+
+pub fn toggle_stats_window(app_handle: AppHandle) -> Result<(), String> {
+    crate::windows::toggle(&app_handle, "stats");
+    Ok(())
+}
+
+/// Settings → Listening stats → "Open".
+#[tauri::command]
+pub fn open_stats_window(app_handle: AppHandle) -> Result<(), String> {
+    crate::windows::show(&app_handle, "stats");
+    Ok(())
+}
+
+/// Settings → About → "What's new".
+#[tauri::command]
+pub fn open_whats_new_window(app_handle: AppHandle) -> Result<(), String> {
+    crate::windows::show(&app_handle, crate::windows::WHATS_NEW);
     Ok(())
 }
 

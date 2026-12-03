@@ -459,6 +459,12 @@
           "markdownDescription": "Enables the get_sync_room_state command without any pre-configured scope."
         },
         {
+          "description": "Enables the get_telemetry_preview command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-telemetry-preview",
+          "markdownDescription": "Enables the get_telemetry_preview command without any pre-configured scope."
+        },
+        {
           "description": "Enables the import_settings command without any pre-configured scope.",
           "type": "string",
           "const": "allow-import-settings",
@@ -507,10 +513,22 @@
           "markdownDescription": "Enables the open_logs_folder command without any pre-configured scope."
         },
         {
+          "description": "Enables the open_stats_window command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-open-stats-window",
+          "markdownDescription": "Enables the open_stats_window command without any pre-configured scope."
+        },
+        {
           "description": "Enables the open_welcome_window command without any pre-configured scope.",
           "type": "string",
           "const": "allow-open-welcome-window",
           "markdownDescription": "Enables the open_welcome_window command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the open_whats_new_window command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-open-whats-new-window",
+          "markdownDescription": "Enables the open_whats_new_window command without any pre-configured scope."
         },
         {
           "description": "Enables the oxitune_bridge command without any pre-configured scope.",
@@ -867,6 +885,12 @@
           "markdownDescription": "Denies the get_sync_room_state command without any pre-configured scope."
         },
         {
+          "description": "Denies the get_telemetry_preview command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-telemetry-preview",
+          "markdownDescription": "Denies the get_telemetry_preview command without any pre-configured scope."
+        },
+        {
           "description": "Denies the import_settings command without any pre-configured scope.",
           "type": "string",
           "const": "deny-import-settings",
@@ -915,10 +939,22 @@
           "markdownDescription": "Denies the open_logs_folder command without any pre-configured scope."
         },
         {
+          "description": "Denies the open_stats_window command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-open-stats-window",
+          "markdownDescription": "Denies the open_stats_window command without any pre-configured scope."
+        },
+        {
           "description": "Denies the open_welcome_window command without any pre-configured scope.",
           "type": "string",
           "const": "deny-open-welcome-window",
           "markdownDescription": "Denies the open_welcome_window command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the open_whats_new_window command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-open-whats-new-window",
+          "markdownDescription": "Denies the open_whats_new_window command without any pre-configured scope."
         },
         {
           "description": "Denies the oxitune_bridge command without any pre-configured scope.",

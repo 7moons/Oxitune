@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title data-i18n="settings.nav.stats">Listening stats</title>
+    <link rel="stylesheet" href="./src/ui/styles.css" />
+  </head>
+  <body>
+    <header class="titlebar" data-tauri-drag-region>
+      <div class="titlebar-title" data-tauri-drag-region>
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 9.2h3V19H5zM10.6 5h2.8v14h-2.8zm5.6 8H19v6h-2.8z"/></svg>
+        <span data-i18n="settings.nav.stats" data-tauri-drag-region>Listening stats</span>
+      </div>
+      <div class="window-controls">
+        <button id="win-min-btn" class="icon-btn sm" data-i18n-label="window.minimize" aria-label="Minimize"><svg class="icon" viewBox="0 0 24 24"><path d="M6 19h12v2H6z"/></svg></button>
+        <button id="win-max-btn" class="icon-btn sm" data-i18n-label="window.maximize" aria-label="Maximize"><svg class="icon" viewBox="0 0 24 24"><path d="M18 4H6c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 14H6V6h12v12z"/></svg></button>
+        <button id="win-close-btn" class="icon-btn sm window-close" data-i18n-label="window.close" aria-label="Close"><svg class="icon" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg></button>
+      </div>
+    </header>
+
+    <main class="settings-content" tabindex="-1">
+      <div id="stats-root">
+          <p id="stats-empty" class="setting-desc stats-empty" data-i18n="settings.stats.empty">Nothing counted yet. Play something and come back.</p>
+
+          <div id="stats-body" class="is-hidden">
+            <div class="stats-totals">
+              <div class="stats-total"><span id="stats-total-time" class="stats-total-value">—</span><span class="stats-total-label" data-i18n="settings.stats.time">listened</span></div>
+              <div class="stats-total"><span id="stats-total-plays" class="stats-total-value">—</span><span class="stats-total-label" data-i18n="settings.stats.plays">plays</span></div>
+              <div class="stats-total"><span id="stats-total-songs" class="stats-total-value">—</span><span class="stats-total-label" data-i18n="settings.stats.songs">songs</span></div>
+              <div class="stats-total"><span id="stats-total-artists" class="stats-total-value">—</span><span class="stats-total-label" data-i18n="settings.stats.artists">artists</span></div>
+            </div>
+            <p id="stats-since" class="setting-desc"></p>
+
+            <h3 class="stats-heading" data-i18n="settings.stats.last30">Last 30 days</h3>
+            <div id="stats-days" class="stats-days"></div>
+
+            <h3 class="stats-heading" data-i18n="settings.stats.topTracks">Most listened songs</h3>
+            <ol id="stats-top-tracks" class="stats-list"></ol>
+
+            <h3 class="stats-heading" data-i18n="settings.stats.topArtists">Most listened artists</h3>
+            <ol id="stats-top-artists" class="stats-list"></ol>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-text">
+              <span class="setting-title" data-i18n="settings.stats.data.title">Your data</span>
+              <span class="setting-desc" data-i18n="settings.stats.data.desc">Export everything as a JSON file, or delete it</span>
+            </div>
+            <div class="form-actions">
+              <button id="stats-refresh-btn" class="btn btn-tonal" data-i18n="settings.stats.refresh">Refresh</button>
+              <button id="stats-export-btn" class="btn btn-tonal" data-i18n="settings.stats.export">Export</button>
+              <button id="stats-clear-btn" class="btn btn-tonal btn-danger" data-i18n="settings.stats.clear">Delete</button>
+            </div>
+          </div>
+      </div>
+    </main>
+
+    <script type="module" src="./src/ui/statsWindow.ts"></script>
+  </body>
+</html>

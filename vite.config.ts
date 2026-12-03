@@ -22,6 +22,8 @@ export default defineConfig({
         local: resolve(__dirname, 'local.html'),
         sync: resolve(__dirname, 'sync.html'),
         welcome: resolve(__dirname, 'welcome.html'),
+        stats: resolve(__dirname, 'stats.html'),
+        whatsnew: resolve(__dirname, 'whatsnew.html'),
         offline: resolve(__dirname, 'offline.html'),
         preload: resolve(__dirname, 'src/preload/index.ts')
       },

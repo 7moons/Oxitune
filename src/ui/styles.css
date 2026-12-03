@@ -1519,7 +1519,38 @@ button {
   .welcome-dot { transition: none; }
 }
 
-/* Listening stats (Settings) */
+/* What's new (whatsnew.html) and the telemetry preview (Settings) */
+.release-notes {
+  font-size: 14px;
+  line-height: 21px;
+  color: var(--text-secondary);
+}
+.release-notes h2 {
+  margin: 20px 0 8px;
+  font: 500 16px/24px var(--font-display);
+  color: var(--text-primary);
+}
+.release-notes p,
+.release-notes ul {
+  margin: 0 0 10px;
+}
+.release-notes ul {
+  padding-left: 20px;
+}
+.release-notes li {
+  margin-bottom: 6px;
+}
+.release-notes strong {
+  color: var(--text-primary);
+}
+.telemetry-preview {
+  margin: 8px 0 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}
+
+/* Listening stats (stats.html) */
 .stats-empty {
   padding: 12px 0;
 }
