@@ -80,6 +80,11 @@ with `load_full_room_over_lan` (`src-tauri/src/sync_room.rs`): 15 guests found
 the host and joined, the 17th member was refused, every update reached everyone
 (mean 36 ms, worst 170 ms), about 210 kB/s on the wire for the whole room.
 
+Also seen, cause not established, check by hand: after a pause under the new
+host, clicking the play button (host and guest) and MPRIS `Play` did not
+resume, while the space key on the host resumed both. A "hand over" dialog left
+open while that listener dropped did nothing when confirmed, with no message.
+
 **Not verified:** everything under "Windows"; two physical machines (LAN
 through real firewalls, sound, drift); a real 0.4.x build against 0.5.0; an
 actual in-app update from an installed build (needs the production keys).
