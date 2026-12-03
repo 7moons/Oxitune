@@ -5,6 +5,15 @@ import { t } from '../../preload/ui/i18n';
 
 let cleanup: (() => void) | null = null;
 
+/** Where the button goes: at the end of the old bar's right controls, or
+ * before the new bar's "more" button. */
+export function pipMountPoint(doc: Pick<Document, 'querySelector'>): { parent: Element; before: Element | null } | null {
+  const parent = doc.querySelector(
+    'ytmusic-player-bar .right-controls-buttons, #player-bar-background .right-controls-buttons, ytmusic-player-bar .middle-controls-buttons, ytmusic-miniplayer .ytMusicMiniPlayerRightSection'
+  );
+  return parent && { parent, before: parent.querySelector('.ytMusicMiniPlayerMenuButton') };
+}
+
 export const PipPlugin: OxitunePlugin = {
   id: 'pip',
   manifest: manifest as PluginManifest,
@@ -16,11 +25,9 @@ export const PipPlugin: OxitunePlugin = {
     const injectPipButton = () => {
       if (document.getElementById('oxitune-pip-btn')) return;
 
-      const playerBarRight = document.querySelector(
-        'ytmusic-player-bar .right-controls-buttons, #player-bar-background .right-controls-buttons, ytmusic-player-bar .middle-controls-buttons'
-      );
+      const spot = pipMountPoint(document);
 
-      if (playerBarRight) {
+      if (spot) {
         const pipBtn = createIconButton({ id: 'oxitune-pip-btn', label: t().pipButton, iconPath: ICONS.pip });
 
         pipBtn.addEventListener('click', async () => {
@@ -42,7 +49,7 @@ export const PipPlugin: OxitunePlugin = {
           }
         });
 
-        playerBarRight.appendChild(pipBtn);
+        spot.parent.insertBefore(pipBtn, spot.before);
       }
     };
 

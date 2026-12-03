@@ -141,11 +141,18 @@ instance, tray, autostart or global shortcuts. Driven through DevTools.
 Drift here is between two players on one machine and one network, without an
 audio device in the loop.
 
-**Found, not from this release:** one profile got a new YouTube Music player bar
-(`ytmusic-wiz-player-controls`, no `ytmusic-player-bar`), another the old one.
-On the new bar the selectors for next, previous, like, dislike, shuffle, repeat,
-the progress bar and the volume slider match nothing. Check which bar you got
-before judging those controls.
+**Two player bars:** YouTube picks one per visitor, the old
+`ytmusic-player-bar` or the new `ytmusic-miniplayer`. Run the controls on both
+(fresh profiles until you get the other one; selectors are in
+`src/preload/playerBar.ts`). Repeat and shuffle are disabled during ads.
+
+Both bars checked on Windows on 2026-12-03, not signed in: next, previous, like
+and dislike presses, repeat, shuffle, mute, volume, wheel volume, seek,
+play/pause, song details from the page, themes and the picture-in-picture
+button. New bar only: the player-bar tip, and a listener's clicks (room state
+fed to the plugin in the page, no second machine). On the new bar YouTube
+itself shows a curved slider value after a restart but plays a dragged value as
+is, so the first wheel step then jumps in loudness.
 
 **Not verified:** an installed build; opening `oxitune://` links on Windows; an
 update with a wrong `release_signature`; installing a plugin with production

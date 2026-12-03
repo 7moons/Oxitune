@@ -1,0 +1,51 @@
+<!-- Trimmed from music.youtube.com in WebView2, not signed in, 2026-12-03.
+     The aria-labels are Polish on purpose: nothing may match on label text. -->
+<ytmusic-app>
+  <!-- A browse shelf before the bar: its title and arrow must never stand in for the bar's. -->
+  <ytmusic-carousel-shelf-renderer>
+    <yt-formatted-string class="title">Shelf title</yt-formatted-string>
+    <yt-icon-button class="next-button"></yt-icon-button>
+  </ytmusic-carousel-shelf-renderer>
+  <ytmusic-miniplayer slot="player-bar" class="ytMusicMiniPlayerHost">
+    <div class="ytMusicMiniPlayerProgressBarWrapper">
+      <input type="range" class="ytMusicMiniPlayerProgressBar" aria-label="Suwak przewijania" min="0" max="214">
+    </div>
+    <div class="ytMusicMiniPlayerLeftSection">
+      <ytmusic-track-info class="ytmusicTrackInfoHost">
+        <div class="ytmusicTrackInfoThumbnailWrapper"><img class="ytCoreImageHost ytmusicTrackInfoThumbnail" src="https://i.ytimg.com/vi/dQw4w9WgXcQ/bar.jpg"></div>
+        <div class="ytmusicTrackInfoContentInfoWrapper">
+          <div class="ytmusicTrackInfoTitle" title="Never Gonna Give You Up"><span role="text">Never Gonna Give You Up</span></div>
+          <div class="ytmusicTrackInfoByline">
+            <span class="ytmusicTrackInfoBylineItem"><span><a role="button">Rick Astley</a> • <a role="button">Whenever You Need Somebody</a> • 1987</span></span>
+          </div>
+        </div>
+      </ytmusic-track-info>
+    </div>
+    <div class="ytMusicMiniPlayerMiddleSection">
+      <ytmusic-wiz-player-controls class="ytmusicPlayerControlsHost">
+        <div class="ytmusicPlayerControlsMainControls">
+          <div class="ytmusicPlayerControlsControlButton ytmusicPlayerControlsShuffleButton"><button aria-label="Losowo" aria-pressed="false"><span></span></button></div>
+          <div class="ytmusicPlayerControlsControlButton ytmusicPlayerControlsPreviousButton"><button aria-label="Poprzedni"><span></span></button></div>
+          <div class="ytmusicPlayerControlsControlButton ytmusicPlayerControlsPlayPauseButton"><button aria-label="Wstrzymaj"><span></span></button></div>
+          <div class="ytmusicPlayerControlsControlButton ytmusicPlayerControlsNextButton"><button aria-label="Następny"><span></span></button></div>
+          <div class="ytmusicPlayerControlsControlButton ytmusicPlayerControlsRepeatButton"><button aria-label="Powtarzanie wyłączone" aria-pressed="false"><span></span></button></div>
+        </div>
+      </ytmusic-wiz-player-controls>
+    </div>
+    <div class="ytMusicMiniPlayerRightSection">
+      <div class="ytMusicMiniPlayerTimeInfo">0:12 / 3:34</div>
+      <yt-video-action-bar-view-model class="ytMusicMiniPlayerActionBar">
+        <segmented-like-dislike-button-view-model>
+          <like-button-view-model><toggle-button-view-model><button-view-model><button aria-pressed="false" aria-label="ten film podoba się mnie"></button></button-view-model></toggle-button-view-model></like-button-view-model>
+          <dislike-button-view-model><toggle-button-view-model><button-view-model><button aria-pressed="false" aria-label="Ten film mi się nie podoba"></button></button-view-model></toggle-button-view-model></dislike-button-view-model>
+        </segmented-like-dislike-button-view-model>
+      </yt-video-action-bar-view-model>
+      <div class="ytMusicMiniPlayerVolumeWrapper">
+        <div class="ytMusicMiniPlayerMuteButton"><button aria-label="Wycisz"></button></div>
+        <div class="ytMusicMiniPlayerVolumePopup"><slider-shape><input type="range" id="slider" min="0" max="100" step="1" value="100"></slider-shape></div>
+      </div>
+      <div class="ytMusicMiniPlayerMenuButton"><button aria-label="MORE"></button></div>
+    </div>
+  </ytmusic-miniplayer>
+  <ytmusic-player-queue id="queue"></ytmusic-player-queue>
+</ytmusic-app>
