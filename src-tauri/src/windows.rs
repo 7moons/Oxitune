@@ -197,6 +197,28 @@ pub fn close(win: &WebviewWindow) {
 mod tests {
     use super::*;
 
+    /// On Windows a webview built inside a synchronous command deadlocks the
+    /// main thread (WebView2 reentrancy), so commands that can open a window
+    /// must be async.
+    #[test]
+    fn test_commands_that_open_windows_are_async() {
+        let source = include_str!("commands.rs").replace("
+", "
+");
+        let mut checked = 0;
+        for command in source.split("#[tauri::command]
+").skip(1) {
+            let body = command.split("
+}
+").next().unwrap_or_default();
+            if body.contains("windows::show") || body.contains("windows::toggle") {
+                checked += 1;
+                assert!(body.starts_with("pub async fn"), "{}", body.lines().next().unwrap_or_default());
+            }
+        }
+        assert!(checked >= 4, "found only {checked}");
+    }
+
     #[test]
     fn test_every_companion_has_a_capability_and_a_page() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));

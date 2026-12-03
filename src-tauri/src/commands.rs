@@ -76,7 +76,7 @@ pub fn keep_onboarding_done(current: &AppConfig, mut next: AppConfig) -> AppConf
 /// shows up, and the page shows its tips (`onboarding-finished`, also after
 /// "Run setup again"). With `open_settings`, Settings opens over the player.
 #[tauri::command]
-pub fn finish_onboarding(app_handle: AppHandle, state: State<'_, Arc<AppState>>, open_settings: bool) -> Result<(), String> {
+pub async fn finish_onboarding(app_handle: AppHandle, state: State<'_, Arc<AppState>>, open_settings: bool) -> Result<(), String> {
     let mut config = state.config_manager.load();
     if !config.onboarding_done {
         config.onboarding_done = true;
@@ -95,7 +95,7 @@ pub fn finish_onboarding(app_handle: AppHandle, state: State<'_, Arc<AppState>>,
 
 /// Settings → About → "Run setup again".
 #[tauri::command]
-pub fn open_welcome_window(app_handle: AppHandle) -> Result<(), String> {
+pub async fn open_welcome_window(app_handle: AppHandle) -> Result<(), String> {
     crate::windows::show(&app_handle, crate::windows::WELCOME);
     Ok(())
 }
@@ -483,14 +483,14 @@ pub fn toggle_stats_window(app_handle: AppHandle) -> Result<(), String> {
 
 /// Settings → Listening stats → "Open".
 #[tauri::command]
-pub fn open_stats_window(app_handle: AppHandle) -> Result<(), String> {
+pub async fn open_stats_window(app_handle: AppHandle) -> Result<(), String> {
     crate::windows::show(&app_handle, "stats");
     Ok(())
 }
 
 /// Settings → About → "What's new".
 #[tauri::command]
-pub fn open_whats_new_window(app_handle: AppHandle) -> Result<(), String> {
+pub async fn open_whats_new_window(app_handle: AppHandle) -> Result<(), String> {
     crate::windows::show(&app_handle, crate::windows::WHATS_NEW);
     Ok(())
 }
